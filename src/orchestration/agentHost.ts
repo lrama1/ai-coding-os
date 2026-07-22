@@ -1072,6 +1072,16 @@ Before responding, reason through why the previous approach failed and identify 
       const canonical = this.canonicalDomainWriteScopes(node);
       if (!canonical) continue;
       const current = node.writeScopes ?? [];
+      if (node.agentId === "scaffold") {
+        // Scaffold owns the selected target directory. Model-provided scopes
+        // such as "full-stack-03/**" are redundant and become incorrect once
+        // the host strips the duplicated target-folder path prefix.
+        if (current.join("|") !== canonical.join("|")) {
+          node.writeScopes = canonical;
+          node.logs.push("Write scope normalized to entire selected target (**)");
+        }
+        continue;
+      }
       const hasBroadScope = current.some((scope) => scope === "**" || scope === "src/**");
       const normalized = hasBroadScope
         ? canonical
@@ -1117,6 +1127,7 @@ Before responding, reason through why the previous approach failed and identify 
   }
 
   private canonicalDomainWriteScopes(node: TaskGraphNode): string[] | undefined {
+    if (node.agentId === "scaffold") return ["**"];
     // A frontend worker may own the root workspace manifest when no separate
     // integration worker has claimed it. If another worker also claims it,
     // normalizeParallelWorkerScopes serializes the conflicting work.
