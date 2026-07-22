@@ -49,6 +49,12 @@ Rules:
 - Prefer parallel nodes (no dependsOn) when tasks are independent.
 - For full-stack work that has clear directory boundaries, create separate
   frontend and backend "refactor" instances with non-overlapping writeScopes.
+- Frontend workers must use only "client/**" and/or "frontend/**"; backend
+  workers must use only "server/**" and/or "backend/**". Never assign "**",
+  "src/**", or a shared root scope to parallel frontend/backend workers.
+- If separate workers must modify a shared manifest or configuration file,
+  create a later integration worker for that file instead of overlapping their
+  write scopes.
 - Establish shared API/data contracts before parallel frontend/backend nodes.
 - Add an integration node after parallel domain workers when their work must
   be connected. Shared root/config files belong to that integration node.
