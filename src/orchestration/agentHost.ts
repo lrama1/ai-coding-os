@@ -779,7 +779,7 @@ Before responding, reason through why the previous approach failed and identify 
 
     // Normalize model-provided scopes before the graph is rendered so the
     // Flow Graph reflects the actual execution plan from its first update.
-    this.normalizeParallelWorkerScopes(taskGraph);
+    this.normalizeParallelWorkerScopes(taskGraph, opts.targetDir);
     this.removeRedundantDependencies(taskGraph);
 
     // 1.7. Fire the task graph event AFTER all graph manipulation is complete,
@@ -829,6 +829,11 @@ Before responding, reason through why the previous approach failed and identify 
       if (res.targetDir) {
         scaffoldTargetDir = res.targetDir;
         this.lastTargetDir = res.targetDir;
+        // A model may have emitted absolute scope patterns before the folder
+        // picker completed. Rebase remaining worker scopes onto the selected
+        // target before they begin execution.
+        this.normalizeParallelWorkerScopes(taskGraph, scaffoldTargetDir);
+        this.removeRedundantDependencies(taskGraph);
       }
       logs.push(`[${node.id}] ${instance.displayName} (${nodeAgentId}): ${res.result.slice(0, 200)}`);
       if (res.diffs) allDiffs.push(...res.diffs);
@@ -1063,12 +1068,16 @@ Before responding, reason through why the previous approach failed and identify 
    * strictly they follow the scope schema; a valid full-stack request should
    * not fail merely because a planner emitted `**` for both domain workers.
    */
-  private normalizeParallelWorkerScopes(taskGraph: TaskGraph): void {
+  private normalizeParallelWorkerScopes(taskGraph: TaskGraph, targetDir?: string): void {
     // First make individual domain workers tolerant of common project layouts.
     // Some models emit only "frontend/**" but then correctly need to update
     // the root workspace manifest. Add canonical sibling paths up front;
     // broad scopes are replaced rather than preserved.
     for (const node of taskGraph.nodes) {
+      if (targetDir) {
+        node.readScopes = this.normalizeScopePatterns(node.readScopes ?? ["**"], targetDir);
+        node.writeScopes = this.normalizeScopePatterns(node.writeScopes ?? [], targetDir);
+      }
       const canonical = this.canonicalDomainWriteScopes(node);
       if (!canonical) continue;
       const current = node.writeScopes ?? [];
@@ -1135,6 +1144,34 @@ Before responding, reason through why the previous approach failed and identify 
     if (node.domain === "backend") return ["server/**", "backend/**"];
     if (node.domain === "data") return ["data/**", "db/**", "migrations/**"];
     return undefined;
+  }
+
+  /** Convert model-provided absolute or duplicated-target scope patterns to target-relative globs. */
+  private normalizeScopePatterns(scopes: string[], targetDir: string): string[] {
+    return Array.from(new Set(scopes.map((scope) => this.normalizeScopePattern(scope, targetDir))));
+  }
+
+  private normalizeScopePattern(scope: string, targetDir: string): string {
+    if (!scope || scope === "**") return scope;
+    const normalized = scope.replace(/\\/g, "/").replace(/^\.\//, "");
+    const suffixMatch = normalized.match(/(\/\*\*|\/\*)$/);
+    const suffix = suffixMatch?.[1] ?? "";
+    const base = suffix ? normalized.slice(0, -suffix.length) : normalized;
+    let relativeBase = base;
+    if (path.isAbsolute(base)) {
+      const relative = path.relative(targetDir, base).replace(/\\/g, "/");
+      if (relative && !relative.startsWith("../") && !path.isAbsolute(relative)) {
+        relativeBase = relative;
+      } else {
+        return scope;
+      }
+    }
+    const targetName = path.basename(targetDir).toLowerCase();
+    const parts = relativeBase.split("/");
+    if (parts[0]?.toLowerCase() === targetName && parts.length > 1) {
+      relativeBase = parts.slice(1).join("/");
+    }
+    return `${relativeBase}${suffix}`;
   }
 
   private scopesOverlap(left: string[], right: string[]): boolean {
