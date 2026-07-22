@@ -74,6 +74,10 @@ Rules:
   they can coordinate via the message bus.
 
 AGENT SELECTION — CRITICAL:
+- An explicit request to create, build, generate, or scaffold a new app/project
+  takes priority over any existing workspace context. Use "scaffold" first in
+  that case, prompt the user for a separate target folder, and make all later
+  workers operate under that generated target rather than the open workspace.
 - Use "scaffold" ONLY when creating an ENTIRELY NEW project from scratch
   (greenfield, no existing files). The scaffold agent prompts the user for
   a folder location and creates a full project structure.
@@ -256,9 +260,10 @@ Be concise. Reference specific files and commands.`;
 export function buildArchitectUserPrompt(userPrompt: string, contextSummary: string): string {
   const isGreenfield = contextSummary.includes("GREENFIELD");
   const isExisting = contextSummary.includes("EXISTING PROJECT");
+  const requestsNewProject = /\b(create|build|generate|scaffold|start)\b[\s\S]{0,80}\b(app|application|project|service|api|package|library|website|site)\b/i.test(userPrompt);
   let projectHint: string;
-  if (isGreenfield) {
-    projectHint = "\n\nIMPORTANT: This is a GREENFIELD project (no existing files). Use the \"scaffold\" agent to create the project structure. Do NOT ask clarifying questions — proceed with reasonable defaults.";
+  if (isGreenfield || requestsNewProject) {
+    projectHint = "\n\nIMPORTANT: The user explicitly requested a NEW project. Use the \"scaffold\" agent first, even if another workspace is currently open. Scaffold must prompt for a separate target folder, and all later workers must operate under that generated target. Do NOT ask clarifying questions — proceed with reasonable defaults.";
   } else if (isExisting) {
     projectHint = "\n\nIMPORTANT: This is an EXISTING project with files already on disk. Use the \"refactor\" agent to modify or add files — do NOT use the \"scaffold\" agent (that is only for creating entirely new projects from scratch). The user wants to modify the existing project, not create a new one.";
   } else {

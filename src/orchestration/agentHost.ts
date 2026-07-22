@@ -320,7 +320,7 @@ export class AgentHost implements vscode.Disposable {
     conversationHistory?: ConversationTurn[];
   }) {
     const hasWorkspace = (vscode.workspace.workspaceFolders?.length ?? 0) > 0;
-    const explicitlyNew = /\b(create|scaffold|generate)\s+(a\s+)?(new\s+)?(project|app|application|service|api|package|library)\b/i.test(opts.prompt);
+    const explicitlyNew = this.isExplicitNewProjectRequest(opts.prompt);
     const workerId: WorkerAgentId = !hasWorkspace || explicitlyNew ? "scaffold" : "refactor";
     return this.runSingleAgent(workerId, { ...opts, roleId: "software-engineer" });
   }
@@ -568,6 +568,10 @@ Before responding, reason through why the previous approach failed and identify 
     return agentId === "refactor" || agentId === "style" || agentId === "inline" || agentId === "scaffold";
   }
 
+  private isExplicitNewProjectRequest(prompt: string): boolean {
+    return /\b(create|build|generate|scaffold|start)\b[\s\S]{0,80}\b(app|application|project|service|api|package|library|website|site)\b/i.test(prompt);
+  }
+
   /** Full Architect → TaskGraph → multi-agent pipeline. */
   private async runArchitectPipeline(opts: {
     prompt: string;
@@ -598,6 +602,30 @@ Before responding, reason through why the previous approach failed and identify 
     }
     // Note: graphEmitter.fire and executor callback are wired in step 1.7
     // (after all graph manipulation is complete).
+
+    // Defend against planner variance: an explicit new-project request must
+    // always enter the Scaffold flow, even if a model focused on the current
+    // workspace and emitted only refactor nodes.
+    if (this.isExplicitNewProjectRequest(opts.prompt) && !taskGraph.nodes.some((node) => node.agentId === "scaffold")) {
+      const scaffoldId = `node-scaffold-${Date.now()}`;
+      taskGraph.nodes.unshift({
+        id: scaffoldId,
+        type: "scaffold",
+        agentId: "scaffold",
+        instanceId: `scaffold-${Date.now()}`,
+        roleId: "software-engineer",
+        domain: "general",
+        displayName: "Scaffold New Project",
+        readScopes: ["**"],
+        writeScopes: ["**"],
+        inputs: { prompt: opts.prompt },
+        outputs: undefined,
+        status: "pending",
+        logs: ["Inserted by host because the user explicitly requested a new project."],
+        dependsOn: [],
+      });
+      this.audit.log("agent", "Inserted Scaffold node for explicit new-project request");
+    }
 
     // 1.5. If there are multiple scaffold nodes, merge them into one.
     //      The Architect sometimes produces several scaffold nodes for

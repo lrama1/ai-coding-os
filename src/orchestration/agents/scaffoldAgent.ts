@@ -41,7 +41,7 @@ export class ScaffoldAgent extends Agent {
     // NOTE: The "create|new|scaffold|generate" regex is intentionally narrow —
     // it only matches prompts that explicitly ask to create a NEW project.
     // For existing projects, the Architect should use "refactor" instead.
-    const isGreenfield = existingFiles.length === 0 || /\b(create|scaffold|generate)\s+(a\s+)?(new\s+)?(project|app|application|service|api|package|library)\b/i.test(ctx.prompt);
+    const isGreenfield = existingFiles.length === 0 || /\b(create|build|generate|scaffold|start)\b[\s\S]{0,80}\b(app|application|project|service|api|package|library|website|site)\b/i.test(ctx.prompt);
     if (isGreenfield && !ctx.targetDir) {
       // Safety check: if there are existing files, warn that scaffold will
       // create a NEW project (not modify the existing one)
@@ -63,9 +63,11 @@ export class ScaffoldAgent extends Agent {
 
     const peerMessages = this.formatPeerMessages(ctx);
 
-    const contextSummary = existingFiles.length > 0
-      ? `Existing files in workspace (${existingFiles.length} total, showing first 30):\n${existingFiles.slice(0, 30).map((f: string) => `- ${f}`).join("\n")}`
-      : "The workspace is empty — this is a greenfield project.";
+    const contextSummary = ctx.targetDir && isGreenfield
+      ? "A separate target folder was selected for a NEW independent project. The currently open workspace is reference-only; do not modify, reuse paths from, or add files to it. Create every generated file under the selected target folder."
+      : existingFiles.length > 0
+        ? `Existing files in workspace (${existingFiles.length} total, showing first 30):\n${existingFiles.slice(0, 30).map((f: string) => `- ${f}`).join("\n")}`
+        : "The workspace is empty — this is a greenfield project.";
 
     const locationHint = ctx.targetDir
       ? `\n\nFiles should be created under: ${ctx.targetDir}`
