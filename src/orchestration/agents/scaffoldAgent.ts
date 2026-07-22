@@ -70,7 +70,7 @@ export class ScaffoldAgent extends Agent {
         : "The workspace is empty — this is a greenfield project.";
 
     const locationHint = ctx.targetDir
-      ? `\n\nFiles should be created under: ${ctx.targetDir}`
+      ? `\n\nFiles should be created under: ${ctx.targetDir}. Output paths RELATIVE to this folder only. Never prefix a path with the selected folder name (${require("path").basename(ctx.targetDir)}) and never output an absolute path.`
       : "";
 
     const userPrompt = `${peerMessages}${contextSummary}${locationHint}\n\n---\n\nTask:\n${ctx.prompt}\n\nProduce the file creations JSON array.`;

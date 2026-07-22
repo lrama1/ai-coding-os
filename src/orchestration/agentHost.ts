@@ -474,8 +474,8 @@ Before responding, reason through why the previous approach failed and identify 
     };
 
     const res: AgentRunResult = await impl.run(ctx);
-    const diffs = res.diffs ?? [];
-    const files = res.files ?? [];
+    const diffs = this.normalizeTargetDiffPaths(res.diffs ?? [], opts.targetDir);
+    const files = this.normalizeTargetFilePaths(res.files ?? [], opts.targetDir);
     if (agentId === "scaffold" && /scaffold cancelled/i.test(res.text)) {
       throw new Error("Scaffold cancelled by user.");
     }
@@ -571,6 +571,42 @@ Before responding, reason through why the previous approach failed and identify 
         throw new Error(`Worker ${instance.instanceId} proposed ${diff.filePath} outside write scopes: ${instance.writeScopes.join(", ")}`);
       }
     }
+  }
+
+  /**
+   * Models sometimes repeat the selected project folder in an otherwise
+   * relative path (for example "full-stack-02/client/App.tsx"). Since the
+   * host already resolves relative paths under targetDir, strip that duplicate
+   * first segment before scope validation and writes.
+   */
+  private normalizeTargetDiffPaths(diffs: DiffEntry[], targetDir?: string): DiffEntry[] {
+    return diffs.map((diff) => ({ ...diff, filePath: this.normalizeTargetPath(diff.filePath, targetDir) }));
+  }
+
+  private normalizeTargetFilePaths(files: FileCreation[], targetDir?: string): FileCreation[] {
+    return files.map((file) => ({ ...file, path: this.normalizeTargetPath(file.path, targetDir) }));
+  }
+
+  private normalizeTargetPath(filePath: string, targetDir?: string): string {
+    if (!targetDir) return filePath;
+    if (path.isAbsolute(filePath)) {
+      const relative = path.relative(targetDir, filePath).replace(/\\/g, "/");
+      // Keep outside-target absolute paths intact so scope validation rejects
+      // them; safely normalize paths that are already under the target.
+      if (relative && !relative.startsWith("../") && !path.isAbsolute(relative)) {
+        return this.normalizeTargetPath(relative, targetDir);
+      }
+      return filePath;
+    }
+    const normalized = filePath.replace(/\\/g, "/").replace(/^\.\//, "");
+    const targetName = path.basename(targetDir).toLowerCase();
+    const parts = normalized.split("/");
+    if (parts[0]?.toLowerCase() === targetName && parts.length > 1) {
+      const rewritten = parts.slice(1).join("/");
+      this.audit.log("agent", `Removed duplicated target folder from generated path: ${filePath} → ${rewritten}`);
+      return rewritten;
+    }
+    return filePath;
   }
 
   /** Workers whose primary responsibility is an edit must not silently succeed with no diff. */

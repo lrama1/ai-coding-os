@@ -2,7 +2,7 @@
   "name": "ai-coding-os",
   "displayName": "AI Coding OS",
   "description": "Role-based agentic coding assistant with scoped parallel workers, workspace indexing, LLM routing, guardrails, and verification.",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "publisher": "ai-coding-os",
   "license": "MIT",
   "repository": {
