@@ -2,7 +2,7 @@
 
 A VS Code extension that provides multi-agent AI coding assistance with:
 
-- Full-workspace indexing (AST, symbols, call graph, TF-IDF embeddings)
+- Full-workspace indexing for supported source and configuration files (AST, symbols, call graph, TF-IDF embeddings)
 - Per-project context selection
 - Public role catalog (Auto / Team Lead, Architect, Software Engineer, Debugger, QA Engineer, Code Reviewer)
 - Dynamic scoped workers for frontend, backend, data, infrastructure, and integration tasks
@@ -31,7 +31,9 @@ Existing worker IDs (`refactor`, `scaffold`, `test`, `navigation`, `style`,
 ## Runtime verification
 
 After generated changes are approved, the Verifier runs safe local checks by
-default, requesting permission for every command. Supported stacks include:
+default. Commands request permission unless the user has chosen **Allow all**
+for that command category during the current extension session. Supported
+stacks include:
 
 - Node.js / TypeScript / JavaScript: installs missing dependencies, then runs
   available `build` or `typecheck` scripts (or `node --check` for plain Node
@@ -53,10 +55,22 @@ npm install
 npm run compile        # tsc + webview bundle
 npm run watch         # watch both
 npm run typecheck     # type-check only
+npm run test:unit     # run unit tests
 ```
 
 Press <kbd>F5</kbd> in VS Code to launch an Extension Development Host with
 the extension loaded.
+
+## Typical workflow
+
+1. Open a project folder and wait for indexing to finish.
+2. Use **Auto / Team Lead** for a feature, bug, or generated project request.
+3. Review worker status in the Flow Graph and concise guidance in the
+  Conversation panel.
+4. Review the proposed files, then approve or reject them in the centered
+  VS Code confirmation dialog.
+5. After approval, review post-approval runtime verification and any
+  remediation proposal before running the documented project commands.
 
 ## Commands
 
@@ -64,7 +78,7 @@ the extension loaded.
 |---|---|
 | `AI Coding OS: Open Prompt Panel` | Main prompt UI |
 | `AI Coding OS: Open Context Picker` | Manage context profiles |
-| `AI Coding OS: Open Agent Config` | Configure agents |
+| `AI Coding OS: Open Agent Config` | Configure internal worker models and behavior |
 | `AI Coding OS: Open Key Management` | Manage API keys |
 | `AI Coding OS: Open Task Graph` | Task graph view (stub) |
 | `AI Coding OS: Re-index Workspace` | Force a full re-index |
@@ -92,7 +106,9 @@ See `package.json` `contributes.configuration` for all settings. Key ones:
 - `aiCodingOS.indexing.excludeGlobs` — glob patterns to skip
 - `aiCodingOS.indexing.embeddingsBackend` — `local-tfidf` (default) or `none`
 - `aiCodingOS.copilot.enabled` — use Copilot via VS Code LM API
+- `aiCodingOS.envKey.autoDetect` — prefer a detected API-key provider over Copilot
 - `aiCodingOS.guardrails.maxFilesPerChange` — guardrail limit
+- `aiCodingOS.agents.parallelExecution` — allow independent scoped workers to run concurrently
 - `aiCodingOS.agents.maxRecoveryAttempts` — alternative-solution retries after a worker failure
 - `aiCodingOS.runtimeVerification.enabled` — run safe local verification checks
 - `aiCodingOS.audit.log` — write audit entries
