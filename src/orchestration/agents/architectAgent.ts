@@ -51,7 +51,7 @@ export class ArchitectAgent extends Agent {
 
   private async buildContextSummary(ctx: AgentRunContext): Promise<string> {
     try {
-      const root = await this.getWorkspaceRoot();
+      const root = ctx.targetDir ? { fsPath: ctx.targetDir } : await this.getWorkspaceRoot();
       if (!root) {
         ctx.audit.log("agent", `Architect: no workspace open — treating as greenfield project`);
         return "PROJECT TYPE: GREENFIELD (no workspace open). The user wants to create something new.";
@@ -70,7 +70,8 @@ export class ArchitectAgent extends Agent {
       }
       ctx.audit.log("agent", `Architect: found ${files.length} files`);
       const visible = files.slice(0, 100);
-      return `PROJECT TYPE: EXISTING PROJECT (workspace has ${files.length} files).\n\nIndexed files (showing first 100 of ${files.length}):\n${visible.map((f: string) => "- " + f).join("\n")}`;
+      const targetHint = ctx.targetDir ? "FOLLOW-UP TARGET: use this generated project, not other workspace folders.\n\n" : "";
+      return `${targetHint}PROJECT TYPE: EXISTING PROJECT (workspace has ${files.length} files).\n\nIndexed files (showing first 100 of ${files.length}):\n${visible.map((f: string) => "- " + f).join("\n")}`;
     } catch (e: any) {
       ctx.audit.log("agent", `Architect could not list files: ${e?.message ?? e}`);
       return "PROJECT TYPE: UNKNOWN (could not list files). This may be a greenfield project.";
