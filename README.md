@@ -7,8 +7,6 @@ A VS Code extension that provides multi-agent AI coding assistance with:
 - Public role catalog (Auto / Team Lead, Architect, Software Engineer, Debugger, QA Engineer, Code Reviewer)
 - Dynamic scoped workers for frontend, backend, data, infrastructure, and integration tasks
 - Default safe local runtime verification for generated projects
-- Approval-aware continuation, runtime remediation, and bounded alternative-solution recovery
-- Live Flow Graph with scoped worker status, errors, and developer next steps
 - Per-agent LLM selection (Copilot, OpenAI, Anthropic, OpenRouter)
 - Environment variable API key detection
 - Guardrails + diff approval
@@ -28,22 +26,7 @@ run them in parallel with non-overlapping write scopes, then run integration,
 QA, review, and verification phases.
 
 Existing worker IDs (`refactor`, `scaffold`, `test`, `navigation`, `style`,
-`inline`, `verifier`, `reviewer`) remain internal and persisted for backward
-compatibility.
-
-## Workflow and approval
-
-Auto / Team Lead plans an internal task graph, executes independent scoped
-workers in parallel, and presents proposed edits in a centered VS Code approval
-dialog. The Conversation panel shows the plan, changed files, and developer
-next steps; the Flow Graph shows worker status, dependencies, scopes, errors,
-and node-level output details.
-
-After approval, the extension resumes with post-approval verification against
-the files actually written to disk. If runtime verification fails, a scoped
-Software Engineer remediation worker proposes a focused fix for another
-approval cycle. Workers also receive up to the configured number of
-alternative-solution attempts for recoverable failures.
+`inline`, `verifier`) remain internal and persisted for backward compatibility.
 
 ## Runtime verification
 
@@ -83,16 +66,9 @@ the extension loaded.
 | `AI Coding OS: Open Context Picker` | Manage context profiles |
 | `AI Coding OS: Open Agent Config` | Configure agents |
 | `AI Coding OS: Open Key Management` | Manage API keys |
-| `AI Coding OS: Open Task Graph` | Review task graph details and proposed changes |
-| `AI Coding OS: Open Flow Graph` | Open the live worker execution graph |
-| `AI Coding OS: Open Settings` | Configure verification, retries, and guardrails |
+| `AI Coding OS: Open Task Graph` | Task graph view (stub) |
 | `AI Coding OS: Re-index Workspace` | Force a full re-index |
 | `AI Coding OS: Scan Environment for API Keys` | Detect API keys in env vars |
-| `AI Coding OS: Semantic Search…` | Search indexed code semantically |
-| `AI Coding OS: Explain Subsystem…` | Explain a subsystem using the Explorer worker |
-| `AI Coding OS: Trace Symbol…` | Find a symbol definition and references |
-| `AI Coding OS: List Available Models` | List models available from configured providers |
-| `AI Coding OS: Show Active LLM Provider` | Show the provider selected from available keys/settings |
 
 ## Layout
 
@@ -117,8 +93,6 @@ See `package.json` `contributes.configuration` for all settings. Key ones:
 - `aiCodingOS.indexing.embeddingsBackend` — `local-tfidf` (default) or `none`
 - `aiCodingOS.copilot.enabled` — use Copilot via VS Code LM API
 - `aiCodingOS.guardrails.maxFilesPerChange` — guardrail limit
-- `aiCodingOS.guardrails.requireApproval` — require modal approval before writes
 - `aiCodingOS.agents.maxRecoveryAttempts` — alternative-solution retries after a worker failure
 - `aiCodingOS.runtimeVerification.enabled` — run safe local verification checks
-- `aiCodingOS.runtimeVerification.installDependencies` — install missing dependencies before checks
 - `aiCodingOS.audit.log` — write audit entries
