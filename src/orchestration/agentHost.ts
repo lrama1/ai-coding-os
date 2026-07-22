@@ -665,6 +665,11 @@ Before responding, reason through why the previous approach failed and identify 
       this.removeRedundantDependencies(taskGraph);
     }
 
+    // Normalize model-provided scopes before the graph is rendered so the
+    // Flow Graph reflects the actual execution plan from its first update.
+    this.normalizeParallelWorkerScopes(taskGraph);
+    this.removeRedundantDependencies(taskGraph);
+
     // 1.7. Fire the task graph event AFTER all graph manipulation is complete,
     //      so the flow graph shows the final graph (not the raw Architect output).
     this.graphEmitter.fire(taskGraph);
@@ -925,21 +930,84 @@ Before responding, reason through why the previous approach failed and identify 
         if (!nodeIds.has(dependency)) throw new Error(`Unknown dependency ${dependency} on node ${node.id}`);
       }
     }
-    // Nodes that can execute concurrently must not claim identical explicit
-    // write scopes. Wildcard/general scopes are permitted only for workers
-    // serialized by dependencies or for the integration/scaffold strategy.
+    // Scope conflicts should already have been normalized or serialized.
+    // Keep this final check as a guard against malformed future graph input.
     for (let i = 0; i < taskGraph.nodes.length; i++) {
       for (let j = i + 1; j < taskGraph.nodes.length; j++) {
         const left = taskGraph.nodes[i];
         const right = taskGraph.nodes[j];
-        const serialized = (left.dependsOn ?? []).includes(right.id) || (right.dependsOn ?? []).includes(left.id);
+        const serialized = this.nodeDependsOn(taskGraph, left.id, right.id) || this.nodeDependsOn(taskGraph, right.id, left.id);
         if (serialized) continue;
-        const overlap = (left.writeScopes ?? []).some((scope) => (right.writeScopes ?? []).includes(scope));
+        const overlap = this.scopesOverlap(left.writeScopes ?? [], right.writeScopes ?? []);
         if (overlap && left.domain !== "integration" && right.domain !== "integration" && left.agentId !== "scaffold" && right.agentId !== "scaffold") {
           throw new Error(`Parallel worker scopes overlap: ${left.instanceId} and ${right.instanceId}`);
         }
       }
     }
+  }
+
+  /**
+   * Repair model-emitted broad scopes before scheduling. Models vary in how
+   * strictly they follow the scope schema; a valid full-stack request should
+   * not fail merely because a planner emitted `**` for both domain workers.
+   */
+  private normalizeParallelWorkerScopes(taskGraph: TaskGraph): void {
+    for (let i = 0; i < taskGraph.nodes.length; i++) {
+      for (let j = i + 1; j < taskGraph.nodes.length; j++) {
+        const left = taskGraph.nodes[i];
+        const right = taskGraph.nodes[j];
+        if (this.nodeDependsOn(taskGraph, left.id, right.id) || this.nodeDependsOn(taskGraph, right.id, left.id)) continue;
+        if (!this.scopesOverlap(left.writeScopes ?? [], right.writeScopes ?? [])) continue;
+
+        const normalizedLeft = this.canonicalDomainWriteScopes(left);
+        const normalizedRight = this.canonicalDomainWriteScopes(right);
+        if (normalizedLeft && normalizedRight) {
+          left.writeScopes = normalizedLeft;
+          right.writeScopes = normalizedRight;
+          left.logs.push(`Write scope normalized to ${normalizedLeft.join(", ")}`);
+          right.logs.push(`Write scope normalized to ${normalizedRight.join(", ")}`);
+          this.audit.log("agent", `Normalized overlapping worker scopes: ${left.instanceId} / ${right.instanceId}`, {
+            leftScopes: normalizedLeft,
+            rightScopes: normalizedRight,
+          });
+        }
+
+        if (!this.scopesOverlap(left.writeScopes ?? [], right.writeScopes ?? [])) continue;
+
+        // Unknown/shared domains cannot safely write in parallel. Serialize
+        // deterministically rather than rejecting the entire task graph.
+        right.dependsOn = right.dependsOn ?? [];
+        if (!right.dependsOn.includes(left.id)) {
+          right.dependsOn.push(left.id);
+          right.logs.push(`Serialized after ${left.displayName ?? left.id} because write scopes overlap`);
+          this.audit.log("agent", `Serialized conflicting workers: ${left.instanceId} → ${right.instanceId}`);
+        }
+      }
+    }
+  }
+
+  private canonicalDomainWriteScopes(node: TaskGraphNode): string[] | undefined {
+    if (node.domain === "frontend") return ["client/**", "frontend/**"];
+    if (node.domain === "backend") return ["server/**", "backend/**"];
+    if (node.domain === "data") return ["data/**", "db/**", "migrations/**"];
+    return undefined;
+  }
+
+  private scopesOverlap(left: string[], right: string[]): boolean {
+    return left.some((leftScope) => right.some((rightScope) => {
+      if (leftScope === "**" || rightScope === "**") return true;
+      if (leftScope === rightScope) return true;
+      const leftRoot = leftScope.replace(/\*+$/, "").replace(/\/$/, "");
+      const rightRoot = rightScope.replace(/\*+$/, "").replace(/\/$/, "");
+      return Boolean(leftRoot && rightRoot && (leftRoot.startsWith(rightRoot) || rightRoot.startsWith(leftRoot)));
+    }));
+  }
+
+  private nodeDependsOn(taskGraph: TaskGraph, nodeId: string, dependencyId: string, seen = new Set<string>()): boolean {
+    if (nodeId === dependencyId || seen.has(nodeId)) return nodeId === dependencyId;
+    seen.add(nodeId);
+    const node = taskGraph.nodes.find((candidate) => candidate.id === nodeId);
+    return (node?.dependsOn ?? []).some((dependency) => this.nodeDependsOn(taskGraph, dependency, dependencyId, seen));
   }
 
   /**
