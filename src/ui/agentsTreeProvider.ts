@@ -29,7 +29,7 @@ export class AgentsTreeProvider implements vscode.TreeDataProvider<AgentItem> {
     const roleItems = roles.map((role) => {
       const worker = this.agentHost.get(role.defaultWorkerId);
       const effective = worker && this.modelRouter
-        ? this.modelRouter.resolveForDisplaySync(worker.modelConfig)
+        ? this.modelRouter.resolveForDisplaySync(worker.modelConfig, { modelPinned: worker.modelPinned })
         : worker
           ? { config: worker.modelConfig, source: "worker-default" }
           : undefined;
@@ -40,7 +40,7 @@ export class AgentsTreeProvider implements vscode.TreeDataProvider<AgentItem> {
       return item;
     });
     const workerItems = agents.map((a) => {
-      const effective = this.modelRouter?.resolveForDisplaySync(a.modelConfig) ?? { config: a.modelConfig, source: "agent-default" };
+      const effective = this.modelRouter?.resolveForDisplaySync(a.modelConfig, { modelPinned: a.modelPinned }) ?? { config: a.modelConfig, source: "agent-default" };
       const isOverridden = effective.source !== "agent-default";
       const label = isOverridden
         ? `${a.displayName} → ${effective.config.provider}/${effective.config.modelId}`

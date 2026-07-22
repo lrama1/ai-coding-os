@@ -53,7 +53,13 @@ export function AgentsView() {
     if (!selected) return;
     const model = models.find((m) => `${m.provider}:${m.modelId}` === value);
     if (!model) return;
-    updateModel({ provider: model.provider as Provider, modelId: model.modelId });
+    const next = {
+      ...selected,
+      modelConfig: { ...selected.modelConfig, provider: model.provider as Provider, modelId: model.modelId },
+      modelPinned: true,
+    };
+    setSelected(next);
+    vscode?.postMessage({ type: "save-agent", agent: next });
   }
 
   return (

@@ -6,7 +6,7 @@ export const DEFAULT_AGENTS: Record<WorkerAgentId, AgentConfig> = {
     displayName: "Architect",
     modelConfig: {
       provider: "copilot",
-      modelId: "copilot:claude-3.5-sonnet",
+      modelId: "copilot:gpt-5.6-terra",
       temperature: 0.2,
       maxTokens: 16000,
       costTier: "balanced",
@@ -21,10 +21,10 @@ export const DEFAULT_AGENTS: Record<WorkerAgentId, AgentConfig> = {
     displayName: "Refactor",
     modelConfig: {
       provider: "copilot",
-      modelId: "copilot:gpt-4o",
+      modelId: "copilot:gpt-5.6-terra",
       temperature: 0.1,
       maxTokens: 16000,
-      fallbackModelId: "copilot:gpt-4o-mini",
+      fallbackModelId: "copilot:gpt-5.6-terra",
       costTier: "balanced",
     },
     tools: ["read", "write", "search", "applyDiff"],
@@ -37,7 +37,7 @@ export const DEFAULT_AGENTS: Record<WorkerAgentId, AgentConfig> = {
     displayName: "Test",
     modelConfig: {
       provider: "copilot",
-      modelId: "copilot:gpt-4o",
+      modelId: "copilot:gpt-5.6-terra",
       temperature: 0.2,
       maxTokens: 12000,
       costTier: "balanced",
@@ -52,7 +52,7 @@ export const DEFAULT_AGENTS: Record<WorkerAgentId, AgentConfig> = {
     displayName: "Debugger",
     modelConfig: {
       provider: "copilot",
-      modelId: "copilot:claude-3.5-sonnet",
+      modelId: "copilot:gpt-5.6-terra",
       temperature: 0.0,
       maxTokens: 16000,
       costTier: "balanced",
@@ -67,7 +67,7 @@ export const DEFAULT_AGENTS: Record<WorkerAgentId, AgentConfig> = {
     displayName: "Style",
     modelConfig: {
       provider: "copilot",
-      modelId: "copilot:gpt-4o-mini",
+      modelId: "copilot:gpt-5.6-terra",
       temperature: 0.0,
       maxTokens: 8000,
       costTier: "cheap",
@@ -82,7 +82,7 @@ export const DEFAULT_AGENTS: Record<WorkerAgentId, AgentConfig> = {
     displayName: "Inline",
     modelConfig: {
       provider: "copilot",
-      modelId: "copilot:gpt-4o-mini",
+      modelId: "copilot:gpt-5.6-terra",
       temperature: 0.1,
       maxTokens: 4000,
       costTier: "cheap",
@@ -97,7 +97,7 @@ export const DEFAULT_AGENTS: Record<WorkerAgentId, AgentConfig> = {
     displayName: "Navigation",
     modelConfig: {
       provider: "copilot",
-      modelId: "copilot:text-embedding-3-small",
+      modelId: "copilot:gpt-5.6-terra",
       temperature: 0.0,
       maxTokens: 8000,
       costTier: "cheap",
@@ -112,10 +112,10 @@ export const DEFAULT_AGENTS: Record<WorkerAgentId, AgentConfig> = {
     displayName: "Scaffold",
     modelConfig: {
       provider: "copilot",
-      modelId: "copilot:claude-3.5-sonnet",
+      modelId: "copilot:gpt-5.6-terra",
       temperature: 0.1,
       maxTokens: 32000,
-      fallbackModelId: "copilot:gpt-4o",
+      fallbackModelId: "copilot:gpt-5.6-terra",
       costTier: "balanced",
     },
     tools: ["read", "write", "createFiles", "search"],
@@ -128,7 +128,7 @@ export const DEFAULT_AGENTS: Record<WorkerAgentId, AgentConfig> = {
     displayName: "Verifier",
     modelConfig: {
       provider: "copilot",
-      modelId: "copilot:gpt-4o",
+      modelId: "copilot:gpt-5.6-terra",
       temperature: 0.0,
       maxTokens: 8000,
       costTier: "cheap",
@@ -143,7 +143,7 @@ export const DEFAULT_AGENTS: Record<WorkerAgentId, AgentConfig> = {
     displayName: "Code Reviewer",
     modelConfig: {
       provider: "copilot",
-      modelId: "copilot:claude-3.5-sonnet",
+      modelId: "copilot:gpt-5.6-terra",
       temperature: 0.0,
       maxTokens: 12000,
       costTier: "balanced",
