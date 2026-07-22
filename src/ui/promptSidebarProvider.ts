@@ -1,0 +1,465 @@
+import * as vscode from "vscode";
+import { IndexService } from "../indexing/indexService";
+import { ContextManager } from "../context/contextManager";
+import { ModelRouter } from "../llm/modelRouter";
+import { AgentHost } from "../orchestration/agentHost";
+import { Guardrails } from "../orchestration/guardrails";
+import { AuditLog } from "../orchestration/auditLog";
+import { HostMessage, WebviewMessage, Provider } from "../shared/types";
+import { MSG } from "../shared/constants";
+
+interface Deps {
+  indexService: IndexService;
+  contextManager: ContextManager;
+  modelRouter: ModelRouter;
+  agentHost: AgentHost;
+  guardrails: Guardrails;
+  audit: AuditLog;
+}
+
+/**
+ * PromptSidebarProvider — registers the main prompt UI as a sidebar
+ * WebviewView (Copilot-style), plus secondary panels for context picker,
+ * agent config, key management, and task graph.
+ *
+ * The sidebar view is registered via package.json `views` with `type: "webview"`.
+ */
+export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode.Disposable {
+  private view: vscode.WebviewView | undefined;
+  private contextPickerPanel: vscode.WebviewPanel | undefined;
+  private agentConfigPanel: vscode.WebviewPanel | undefined;
+  private keyMgmtPanel: vscode.WebviewPanel | undefined;
+  private taskGraphPanel: vscode.WebviewPanel | undefined;
+  private readonly disposables: vscode.Disposable[] = [];
+
+  constructor(private ctx: vscode.ExtensionContext, private deps: Deps) {
+    // Push status updates to the active sidebar view
+    this.deps.indexService.onStatusChange((status) => this.broadcast({ type: "index-status", status }));
+    this.deps.contextManager.onProfilesChange((profiles) =>
+      this.broadcast({ type: "context-profiles", profiles })
+    );
+    this.deps.agentHost.onAgentsChange(() => this.broadcastAgents());
+    // Forward audit log entries to the webview for the log panel
+    this.deps.audit.onEntry((entry) => {
+      this.broadcast({ type: "audit-entry", category: entry.category, message: entry.message });
+    });
+  }
+
+  /** Called by VS Code when the sidebar webview view is first shown. */
+  async resolveWebviewView(view: vscode.WebviewView): Promise<void> {
+    this.view = view;
+    view.webview.options = {
+      enableScripts: true,
+      localResourceRoots: [this.ctx.extensionUri],
+    };
+    view.webview.html = this.getHtml(view.webview, "main");
+    view.webview.onDidReceiveMessage(
+      (msg: WebviewMessage) => this.onMessage(msg, view),
+      null,
+      this.ctx.subscriptions
+    );
+    view.onDidDispose(() => {
+      this.view = undefined;
+    });
+    await this.sendInitialState(view);
+  }
+
+  /** Reveal the sidebar view (used by the "Open Prompt Panel" command). */
+  async openOrReveal(): Promise<vscode.WebviewView | undefined> {
+    if (this.view) {
+      this.view.show(true);
+      return this.view;
+    }
+    await vscode.commands.executeCommand("aiCodingOS.prompt.focus");
+    return this.view;
+  }
+
+  openContextPicker(): void {
+    if (this.contextPickerPanel) {
+      this.contextPickerPanel.reveal();
+      return;
+    }
+    this.contextPickerPanel = this.createPanel("Context Picker — AI Coding OS", "context");
+    this.contextPickerPanel.onDidDispose(
+      () => (this.contextPickerPanel = undefined),
+      null,
+      this.ctx.subscriptions
+    );
+  }
+
+  openAgentConfig(): void {
+    if (this.agentConfigPanel) {
+      this.agentConfigPanel.reveal();
+      return;
+    }
+    this.agentConfigPanel = this.createPanel("Agent Config — AI Coding OS", "agents");
+    this.agentConfigPanel.onDidDispose(
+      () => (this.agentConfigPanel = undefined),
+      null,
+      this.ctx.subscriptions
+    );
+  }
+
+  openKeyManagement(): void {
+    if (this.keyMgmtPanel) {
+      this.keyMgmtPanel.reveal();
+      return;
+    }
+    this.keyMgmtPanel = this.createPanel("Key Management — AI Coding OS", "keys");
+    this.keyMgmtPanel.onDidDispose(
+      () => (this.keyMgmtPanel = undefined),
+      null,
+      this.ctx.subscriptions
+    );
+  }
+
+  openTaskGraph(): void {
+    if (this.taskGraphPanel) {
+      this.taskGraphPanel.reveal();
+      return;
+    }
+    this.taskGraphPanel = this.createPanel("Task Graph — AI Coding OS", "taskgraph");
+    this.taskGraphPanel.onDidDispose(
+      () => (this.taskGraphPanel = undefined),
+      null,
+      this.ctx.subscriptions
+    );
+  }
+
+  private createPanel(title: string, view: string): vscode.WebviewPanel {
+    const panel = vscode.window.createWebviewPanel(
+      "aiCodingOS." + view,
+      title,
+      vscode.ViewColumn.Active,
+      {
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: [this.ctx.extensionUri],
+      }
+    );
+    panel.webview.html = this.getHtml(panel.webview, view);
+    panel.webview.onDidReceiveMessage(
+      (msg: WebviewMessage) => this.onMessage(msg, panel),
+      null,
+      this.ctx.subscriptions
+    );
+    this.sendInitialState(panel);
+    return panel;
+  }
+
+  /**
+   * Build a map of agentId → effective model config (after env-key
+   * provider override). This lets the webview show the actual
+   * provider/model that will be used at runtime, not the raw
+   * configured default.
+   */
+  private async buildEffectiveModels(): Promise<Record<string, { provider: Provider; modelId: string; source: string }>> {
+    const agents = this.deps.agentHost.list();
+    const out: Record<string, { provider: Provider; modelId: string; source: string }> = {};
+    for (const a of agents) {
+      try {
+        const { config, source } = await this.deps.modelRouter.resolveForDisplay(a.modelConfig);
+        out[a.id] = { provider: config.provider, modelId: config.modelId, source };
+      } catch {
+        // ignore — fall back to raw config
+      }
+    }
+    return out;
+  }
+
+  /** Broadcast agents list with effective models to all open webviews. */
+  private async broadcastAgents(): Promise<void> {
+    const agents = this.deps.agentHost.list();
+    const effectiveModels = await this.buildEffectiveModels();
+    this.broadcast({ type: "agents", agents, effectiveModels });
+  }
+
+  /** Send agents list with effective models to a specific webview. */
+  private async sendAgents(target: vscode.WebviewView | vscode.WebviewPanel): Promise<void> {
+    const agents = this.deps.agentHost.list();
+    const effectiveModels = await this.buildEffectiveModels();
+    this.post(target, { type: "agents", agents, effectiveModels });
+  }
+
+  private async sendInitialState(target: vscode.WebviewView | vscode.WebviewPanel): Promise<void> {
+    this.post(target, { type: "index-status", status: this.deps.indexService.getStatus() });
+    this.post(target, { type: "context-profiles", profiles: this.deps.contextManager.list() });
+    await this.sendAgents(target);
+    this.post(target, { type: "roles", roles: this.deps.agentHost.listRoles() });
+    this.post(target, { type: "detected-keys", keys: this.deps.modelRouter.getDetectedKeys() });
+  }
+
+  private async onMessage(
+    msg: WebviewMessage,
+    target: vscode.WebviewView | vscode.WebviewPanel
+  ): Promise<void> {
+    switch (msg.type) {
+      case MSG.WEBVIEW_READY:
+        await this.sendInitialState(target);
+        break;
+      case MSG.REQUEST_INDEX_STATUS:
+        this.post(target, { type: "index-status", status: this.deps.indexService.getStatus() });
+        break;
+      case MSG.REQUEST_CONTEXT_PROFILES:
+        this.post(target, { type: "context-profiles", profiles: this.deps.contextManager.list() });
+        break;
+      case MSG.REQUEST_AGENTS:
+        await this.sendAgents(target);
+        break;
+      case MSG.REQUEST_ROLES:
+        this.post(target, { type: "roles", roles: this.deps.agentHost.listRoles() });
+        break;
+      case MSG.REQUEST_DETECTED_KEYS:
+        this.post(target, { type: "detected-keys", keys: this.deps.modelRouter.getDetectedKeys() });
+        break;
+      case MSG.REQUEST_AVAILABLE_MODELS:
+        try {
+          const models = await this.deps.modelRouter.listAvailableModels();
+          this.post(target, { type: "available-models", models });
+        } catch (e: any) {
+          this.post(target, { type: "error", message: `Failed to list models: ${e?.message ?? e}` });
+        }
+        break;
+      case MSG.SAVE_CONTEXT_PROFILE:
+        this.deps.contextManager.save(msg.profile);
+        break;
+      case MSG.SAVE_AGENT:
+        this.deps.agentHost.save(msg.agent);
+        break;
+      case MSG.STORE_KEY:
+        await this.deps.modelRouter.storeKey(msg.provider, msg.key);
+        this.post(target, { type: "detected-keys", keys: this.deps.modelRouter.getDetectedKeys() });
+        break;
+      case MSG.REMOVE_KEY:
+        await this.deps.modelRouter.removeKey(msg.provider);
+        this.post(target, { type: "detected-keys", keys: this.deps.modelRouter.getDetectedKeys() });
+        break;
+      case MSG.VALIDATE_KEY:
+        this.post(target, { type: "error", message: msg.key ? "Key stored." : "Empty key." });
+        break;
+      case MSG.RUN_PROMPT:
+        await this.handleRunPrompt(msg, target);
+        break;
+      case MSG.APPROVE_DIFFS:
+        if (msg.approved) {
+          const targetDir = this.deps.agentHost.getLastTargetDir();
+          const results = await this.deps.guardrails.applyApproved(msg.diffs, targetDir);
+          const ok = results.filter((r) => r.ok).length;
+          const failed = results.filter((r) => !r.ok);
+          if (failed.length > 0) {
+            const errors = failed.map((f) => `${f.filePath}: ${f.error}`).join("; ");
+            this.post(target, {
+              type: "error",
+              message: `Applied ${ok} file(s), ${failed.length} failed: ${errors}`,
+            });
+          } else {
+            this.post(target, {
+              type: "info",
+              message: `✓ Applied ${ok} file(s) successfully.${targetDir ? ` Location: ${targetDir}` : ""}`,
+            });
+            await this.resumeAfterApproval(target);
+          }
+        } else {
+          this.post(target, { type: "info", message: "Changes rejected." });
+        }
+        break;
+      case MSG.REINDEX:
+        await this.deps.indexService.reindexWorkspace();
+        break;
+    }
+  }
+
+  private async handleRunPrompt(
+    msg: Extract<WebviewMessage, { type: "run-prompt" }>,
+    target: vscode.WebviewView | vscode.WebviewPanel
+  ): Promise<void> {
+    try {
+      const result = await this.deps.agentHost.runPrompt({
+        prompt: msg.prompt,
+        agentId: msg.agentId,
+        modelOverride: msg.modelOverride,
+        conversationHistory: msg.conversationHistory,
+        onProgress: (phase, message) =>
+          this.post(target, { type: "prompt-progress", phase, message }),
+      });
+      this.post(target, {
+        type: "prompt-result",
+        result: result.result,
+        diffs: result.diffs,
+        files: result.files,
+        taskGraph: result.taskGraph,
+      });
+
+      // If there are pending diffs that need approval, show a modal dialog
+      // in the center of the IDE that blocks until the user responds.
+      const pendingDiffs = result.diffs?.filter((d) => !d.approved) ?? [];
+      if (pendingDiffs.length > 0) {
+        const fileNames = pendingDiffs.map((d) => {
+          const parts = d.filePath.replace(/\\/g, "/").split("/");
+          return parts[parts.length - 1];
+        });
+        const fileList = fileNames.length <= 5
+          ? fileNames.join("\n  • ")
+          : `${fileNames.slice(0, 5).join("\n  • ")}\n  • …and ${fileNames.length - 5} more`;
+        const targetDir = this.deps.agentHost.getLastTargetDir();
+        // Use a modal dialog — this creates a centered, blocking dialog
+        // that the user must interact with before continuing.
+        const choice = await vscode.window.showInformationMessage(
+          `AI Coding OS — ${pendingDiffs.length} file change(s) awaiting approval\n\nThe following files will be modified:\n  • ${fileList}`,
+          { modal: true, detail: "Review the changes in the prompt panel's history section before approving. Click 'Approve & Apply' to write the files to disk, or 'Reject' to discard them." },
+          "Approve & Apply",
+          "Reject",
+        );
+        if (choice === "Approve & Apply") {
+          const approved = pendingDiffs.map((d) => ({ ...d, approved: true }));
+          const results = await this.deps.guardrails.applyApproved(approved, targetDir);
+          const ok = results.filter((r) => r.ok).length;
+          const failed = results.filter((r) => !r.ok);
+          if (failed.length > 0) {
+            const errors = failed.map((f) => `${f.filePath}: ${f.error}`).join("; ");
+            this.post(target, {
+              type: "error",
+              message: `Applied ${ok} file(s), ${failed.length} failed: ${errors}`,
+            });
+          } else {
+            this.post(target, {
+              type: "info",
+              message: `✓ Applied ${ok} file(s) successfully.${targetDir ? ` Location: ${targetDir}` : ""}`,
+            });
+            await this.resumeAfterApproval(target);
+          }
+          // Reveal the first changed file in the Explorer
+          if (results.length > 0 && results[0].ok) {
+            try {
+              await vscode.commands.executeCommand("revealInExplorer", vscode.Uri.file(results[0].filePath));
+            } catch { /* ignore */ }
+          }
+        } else if (choice === "Reject") {
+          this.post(target, { type: "info", message: "Changes rejected." });
+        }
+        // Closing the modal (Esc) leaves the diffs in the webview's
+        // history for inline review via the expand/collapse buttons.
+      }
+    } catch (e: any) {
+      this.post(target, { type: "error", message: String(e?.message ?? e) });
+    }
+  }
+
+  /** Continue the host-retained run after an approval applies its diffs. */
+  private async resumeAfterApproval(target: vscode.WebviewView | vscode.WebviewPanel): Promise<void> {
+    try {
+      this.post(target, { type: "info", message: "Resuming the task with post-approval verification…" });
+      const continuation = await this.deps.agentHost.resumeAfterApproval((phase, message) => {
+        this.post(target, { type: "prompt-progress", phase, message });
+      });
+      this.post(target, {
+        type: "prompt-result",
+        result: continuation.result,
+        diffs: continuation.diffs,
+        files: continuation.files,
+        taskGraph: continuation.taskGraph,
+      });
+      const remediationDiffs = continuation.diffs?.filter((diff) => !diff.approved) ?? [];
+      if (remediationDiffs.length > 0) {
+        this.post(target, { type: "info", message: "Runtime remediation is ready for approval." });
+        await this.presentContinuationApproval(remediationDiffs, target);
+        return;
+      }
+      this.post(target, { type: "info", message: "✓ Post-approval continuation completed." });
+    } catch (e: any) {
+      this.post(target, {
+        type: "error",
+        message: `Changes were applied, but post-approval continuation failed: ${e?.message ?? e}`,
+      });
+    }
+  }
+
+  /** Present the same modal approval flow for remediation diffs produced after verification. */
+  private async presentContinuationApproval(
+    pendingDiffs: import("../shared/types").DiffEntry[],
+    target: vscode.WebviewView | vscode.WebviewPanel
+  ): Promise<void> {
+    const fileNames = pendingDiffs.map((diff) => diff.filePath.replace(/\\/g, "/").split("/").pop() ?? diff.filePath);
+    const fileList = fileNames.length <= 5
+      ? fileNames.join("\n  • ")
+      : `${fileNames.slice(0, 5).join("\n  • ")}\n  • …and ${fileNames.length - 5} more`;
+    const choice = await vscode.window.showInformationMessage(
+      `AI Coding OS — runtime remediation proposes ${pendingDiffs.length} file change(s)\n\nThe following files will be modified:\n  • ${fileList}`,
+      { modal: true, detail: "These changes address the runtime verification failure. Approve to apply them and rerun verification." },
+      "Approve & Apply",
+      "Reject"
+    );
+    if (choice !== "Approve & Apply") {
+      if (choice === "Reject") this.post(target, { type: "info", message: "Runtime remediation changes rejected." });
+      return;
+    }
+    const targetDir = this.deps.agentHost.getLastTargetDir();
+    const results = await this.deps.guardrails.applyApproved(
+      pendingDiffs.map((diff) => ({ ...diff, approved: true })),
+      targetDir
+    );
+    const failed = results.filter((result) => !result.ok);
+    if (failed.length > 0) {
+      this.post(target, { type: "error", message: `Runtime remediation apply failed: ${failed.map((result) => `${result.filePath}: ${result.error}`).join("; ")}` });
+      return;
+    }
+    this.post(target, { type: "info", message: `✓ Applied ${results.length} remediation file(s); rerunning verification…` });
+    await this.resumeAfterApproval(target);
+  }
+
+  private post(target: vscode.WebviewView | vscode.WebviewPanel, msg: HostMessage): void {
+    target.webview.postMessage(msg);
+  }
+
+  private broadcast(msg: HostMessage): void {
+    if (this.view) this.view.webview.postMessage(msg);
+    for (const p of [
+      this.contextPickerPanel,
+      this.agentConfigPanel,
+      this.keyMgmtPanel,
+      this.taskGraphPanel,
+    ]) {
+      if (p) p.webview.postMessage(msg);
+    }
+  }
+
+  private getHtml(webview: vscode.Webview, view: string): string {
+    const scriptUri = webview.asWebviewUri(
+      vscode.Uri.joinPath(this.ctx.extensionUri, "out", "webview", "bundle.js")
+    );
+    const styleUri = webview.asWebviewUri(
+      vscode.Uri.joinPath(this.ctx.extensionUri, "media", "webview.css")
+    );
+    const nonce = getNonce();
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="stylesheet" href="${styleUri}" />
+  <title>AI Coding OS</title>
+</head>
+<body data-view="${view}">
+  <div id="root"></div>
+  <script nonce="${nonce}" src="${scriptUri}"></script>
+</body>
+</html>`;
+  }
+
+  dispose(): void {
+    this.view = undefined;
+    this.contextPickerPanel?.dispose();
+    this.agentConfigPanel?.dispose();
+    this.keyMgmtPanel?.dispose();
+    this.taskGraphPanel?.dispose();
+    for (const d of this.disposables) d.dispose();
+  }
+}
+
+function getNonce(): string {
+  let text = "";
+  const possible = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  for (let i = 0; i < 32; i++) text += possible.charAt(Math.floor(Math.random() * possible.length));
+  return text;
+}

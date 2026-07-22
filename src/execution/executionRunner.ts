@@ -1,0 +1,263 @@
+import * as fs from "fs";
+import * as path from "path";
+import * as vscode from "vscode";
+import { LanguageAdapter, RunTestOptions, RuntimeCheckResult, TestExecutionResult } from "./types";
+import { TypeScriptAdapter } from "./typeScriptAdapter";
+import { PythonAdapter } from "./pythonAdapter";
+import { GoAdapter } from "./goAdapter";
+import { RustAdapter } from "./rustAdapter";
+import { AuditLog } from "../orchestration/auditLog";
+
+/**
+ * ExecutionRunner — the core orchestrator for the test execution engine.
+ *
+ * Responsibilities:
+ *   1. Detect the language adapter for a given project directory
+ *   2. Build the test command via the adapter
+ *   3. Execute the command (with user permission via ToolRouter)
+ *   4. Parse the output into a unified TestExecutionResult
+ *
+ * This is the "Runtime-Aware Verification" differentiator:
+ * it closes the gap between code generation and execution.
+ */
+export class ExecutionRunner {
+  private adapters: LanguageAdapter[] = [];
+
+  constructor(private audit: AuditLog) {
+    // Register built-in adapters (ordered by priority)
+    this.adapters.push(new TypeScriptAdapter());
+    this.adapters.push(new PythonAdapter());
+    this.adapters.push(new GoAdapter());
+    this.adapters.push(new RustAdapter());
+  }
+
+  /**
+   * Detect the best adapter for the project at `cwd`.
+   * Returns the adapter with the highest confidence score, or undefined.
+   */
+  async detectAdapter(cwd: string): Promise<LanguageAdapter | undefined> {
+    let best: { adapter: LanguageAdapter; score: number } | undefined;
+    for (const adapter of this.adapters) {
+      const score = await adapter.detectEnvironment(cwd);
+      if (score > 0 && (!best || score > best.score)) {
+        best = { adapter, score };
+      }
+    }
+    if (best) {
+      this.audit.log("agent", `ExecutionRunner: detected ${best.adapter.language} (score ${best.score})`);
+    }
+    return best?.adapter;
+  }
+
+  /**
+   * Run tests for the project at `cwd`.
+   * Uses the detected language adapter to build and parse the command.
+   * Each command prompts the user for permission.
+   */
+  async runTests(
+    cwd: string,
+    opts?: { testFile?: string; testFilter?: string; timeoutMs?: number },
+    runCommand?: (command: string, args: string[], cwd: string) => Promise<{ exitCode: number; stdout: string; stderr: string }>
+  ): Promise<TestExecutionResult> {
+    const adapter = await this.detectAdapter(cwd);
+    if (!adapter) {
+      return {
+        status: "skipped",
+        passedTests: 0,
+        failedTests: 0,
+        skippedTests: 0,
+        stdout: "",
+        stderr: "No language adapter detected for this project.",
+        exitCode: 0,
+        stackTraces: [],
+        summary: "No language adapter detected — skipping test execution.",
+        durationMs: 0,
+      };
+    }
+
+    const testOpts: RunTestOptions = {
+      cwd,
+      testFile: opts?.testFile,
+      testFilter: opts?.testFilter,
+      jsonOutput: true,
+      timeoutMs: opts?.timeoutMs ?? 120000,
+    };
+
+    const { command, args } = adapter.buildTestCommand(testOpts);
+    this.audit.log("agent", `ExecutionRunner: running ${command} ${args.join(" ")}`, { cwd });
+
+    if (!runCommand) {
+      return {
+        status: "error",
+        passedTests: 0,
+        failedTests: 0,
+        skippedTests: 0,
+        stdout: "",
+        stderr: "No command runner available.",
+        exitCode: 1,
+        stackTraces: [],
+        summary: "No command runner available.",
+        durationMs: 0,
+      };
+    }
+
+    const start = Date.now();
+    let result: { exitCode: number; stdout: string; stderr: string };
+    try {
+      result = await runCommand(command, args, cwd);
+    } catch (e: any) {
+      return {
+        status: "error",
+        passedTests: 0,
+        failedTests: 0,
+        skippedTests: 0,
+        stdout: "",
+        stderr: String(e?.message ?? e),
+        exitCode: 1,
+        stackTraces: [],
+        summary: `Command execution failed: ${e?.message ?? e}`,
+        durationMs: Date.now() - start,
+      };
+    }
+    const durationMs = Date.now() - start;
+
+    const parsed = adapter.parseExecutionResult(result.stdout, result.stderr, result.exitCode, durationMs);
+    this.audit.log("agent", `ExecutionRunner: ${parsed.summary} (${parsed.status})`, {
+      passed: parsed.passedTests,
+      failed: parsed.failedTests,
+      errorType: parsed.errorType,
+    });
+
+    return parsed;
+  }
+
+  /**
+   * Run safe local runtime checks for supported generated-project stacks.
+   * This deliberately avoids launching long-lived web servers or browser UIs;
+   * build/type-check/compile commands are deterministic and leave no process
+   * behind while still catching the common generated-code runtime failures.
+   */
+  async runRuntimeChecks(
+    cwd: string,
+    runCommand?: (command: string, args: string[], cwd: string) => Promise<{ exitCode: number; stdout: string; stderr: string }>
+  ): Promise<RuntimeCheckResult> {
+    if (!runCommand) {
+      return { status: "failed", summary: "No command runner available for runtime verification.", checks: [], stdout: "", stderr: "" };
+    }
+    const enabled = vscode.workspace.getConfiguration("aiCodingOS.runtimeVerification").get<boolean>("enabled", true);
+    if (!enabled) {
+      return { status: "skipped", summary: "Runtime verification is disabled in Settings.", checks: [], stdout: "", stderr: "" };
+    }
+    const installDependencies = vscode.workspace.getConfiguration("aiCodingOS.runtimeVerification").get<boolean>("installDependencies", true);
+    const checks: RuntimeCheckResult["checks"] = [];
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const roots = this.findProjectRoots(cwd);
+
+    for (const root of roots) {
+      const adapter = await this.detectAdapter(root);
+      if (!adapter) continue;
+      const commands = this.buildRuntimeCommands(root, adapter.language, installDependencies);
+      for (const check of commands) {
+        this.audit.log("agent", `Runtime verification: ${check.command} ${check.args.join(" ")}`, { cwd: root });
+        let result: { exitCode: number; stdout: string; stderr: string };
+        try {
+          result = await runCommand(check.command, check.args, root);
+        } catch (error: any) {
+          result = { exitCode: 1, stdout: "", stderr: String(error?.message ?? error) };
+        }
+        const commandText = `${check.command} ${check.args.join(" ")}`.trim();
+        const output = `${result.stdout}\n${result.stderr}`.trim();
+        checks.push({ cwd: root, command: commandText, status: result.exitCode === 0 ? "passed" : "failed", output });
+        stdout.push(result.stdout);
+        stderr.push(result.stderr);
+        if (result.exitCode !== 0) {
+          return {
+            status: "failed",
+            summary: `Runtime verification failed: ${commandText} in ${root}`,
+            checks,
+            stdout: stdout.join("\n"),
+            stderr: stderr.join("\n"),
+          };
+        }
+      }
+    }
+    if (checks.length === 0) {
+      return { status: "skipped", summary: "No supported runtime build or compile checks were found.", checks, stdout: "", stderr: "" };
+    }
+    return {
+      status: "passed",
+      summary: `${checks.length} local runtime check(s) passed.`,
+      checks,
+      stdout: stdout.join("\n"),
+      stderr: stderr.join("\n"),
+    };
+  }
+
+  private findProjectRoots(cwd: string): string[] {
+    const roots: string[] = [];
+    const visit = (dir: string, depth: number) => {
+      if (this.hasProjectMarker(dir)) roots.push(dir);
+      if (depth >= 2) return;
+      try {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (!entry.isDirectory() || ["node_modules", ".git", "dist", "build", "out", ".venv", "venv", "target"].includes(entry.name)) continue;
+          visit(path.join(dir, entry.name), depth + 1);
+        }
+      } catch {
+        // Ignore unreadable directories.
+      }
+    };
+    visit(cwd, 0);
+    return roots;
+  }
+
+  private hasProjectMarker(dir: string): boolean {
+    return ["package.json", "requirements.txt", "pyproject.toml", "go.mod", "Cargo.toml"].some(
+      (file) => fs.existsSync(path.join(dir, file))
+    );
+  }
+
+  private buildRuntimeCommands(cwd: string, language: string, installDependencies: boolean): Array<{ command: string; args: string[] }> {
+    if (language === "typescript") {
+      const packagePath = path.join(cwd, "package.json");
+      try {
+        const pkg = JSON.parse(fs.readFileSync(packagePath, "utf8"));
+        const packageManager = fs.existsSync(path.join(cwd, "pnpm-lock.yaml")) ? "pnpm" : fs.existsSync(path.join(cwd, "yarn.lock")) ? "yarn" : "npm";
+        const commands: Array<{ command: string; args: string[] }> = [];
+        if (installDependencies && !fs.existsSync(path.join(cwd, "node_modules"))) {
+          commands.push({ command: packageManager, args: packageManager === "npm" ? ["install"] : ["install"] });
+        }
+        if (pkg.scripts?.build) commands.push({ command: packageManager, args: packageManager === "npm" ? ["run", "build"] : ["run", "build"] });
+        else if (pkg.scripts?.typecheck) commands.push({ command: packageManager, args: packageManager === "npm" ? ["run", "typecheck"] : ["run", "typecheck"] });
+        else {
+          const entry = ["server.js", "index.js", "src/index.js"].find((file) => fs.existsSync(path.join(cwd, file)));
+          if (entry) commands.push({ command: "node", args: ["--check", entry] });
+        }
+        return commands;
+      } catch {
+        return [];
+      }
+    }
+    if (language === "python") {
+      const commands: Array<{ command: string; args: string[] }> = [];
+      if (installDependencies && fs.existsSync(path.join(cwd, "requirements.txt"))) {
+        commands.push({ command: "python", args: ["-m", "pip", "install", "-r", "requirements.txt"] });
+      }
+      commands.push({ command: "python", args: ["-m", "compileall", "-q", "."] });
+      return commands;
+    }
+    // Go and Rust test commands already compile and execute test binaries.
+    return [];
+  }
+
+  /** Register a custom adapter (for extensibility). */
+  registerAdapter(adapter: LanguageAdapter): void {
+    this.adapters.push(adapter);
+  }
+
+  /** List all registered adapters. */
+  listAdapters(): string[] {
+    return this.adapters.map((a) => a.language);
+  }
+}

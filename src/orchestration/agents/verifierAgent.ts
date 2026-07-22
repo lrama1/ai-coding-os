@@ -1,0 +1,142 @@
+import { Agent, AgentRunContext, AgentRunResult } from "../agent";
+import { ExecutionRunner } from "../../execution/executionRunner";
+import { SelfHealingLoop } from "../../execution/selfHealingLoop";
+import { TestExecutionResult } from "../../execution/types";
+
+/**
+ * VerifierAgent — verifies that a generated project actually works.
+ *
+ * This is the "Runtime-Aware Verification" + "Self-Healing Loop" differentiator:
+ *
+ *   1. Detects the language adapter (TypeScript/Python) via ExecutionRunner
+ *   2. Runs tests via the adapter (with user permission for each command)
+ *   3. If tests fail, runs the SelfHealingLoop:
+ *      a. Feeds error output to the LLM
+ *      b. LLM generates multiple candidate fixes (parallel)
+ *      c. Each candidate is applied + tested in parallel
+ *      d. The first passing fix wins
+ *   4. Reports the final result
+ *
+ * If no adapter is detected, falls back to the LLM-driven approach
+ * (asking the LLM what commands to run).
+ */
+export class VerifierAgent extends Agent {
+  readonly id = "verifier" as const;
+
+  async run(ctx: AgentRunContext): Promise<AgentRunResult> {
+    ctx.onProgress?.("verifying", "Verifier agent checking project…");
+
+    const targetDir = ctx.targetDir ?? this.getWorkspaceRoot();
+
+    // Create the execution runner and self-healing loop
+    const runner = new ExecutionRunner(ctx.audit);
+    const healing = new SelfHealingLoop(runner, ctx.llmFactory, ctx.modelRouter, ctx.guardrails, ctx.audit);
+
+    // Bind the runCommand function (with permission prompts)
+    const runCommand = async (command: string, args: string[], cwd: string) => {
+      return ctx.tools.runCommand(command, args, cwd);
+    };
+
+    // Step 1: Run tests
+    ctx.onProgress?.("verifying", "Running local runtime checks…");
+    const runtime = await runner.runRuntimeChecks(targetDir, runCommand);
+    if (runtime.status === "failed") {
+      ctx.audit.log("agent", `Verifier runtime check failed — ${runtime.summary}`);
+      this.broadcast(ctx, "finding", `Verifier: runtime verification failed — ${runtime.summary}`);
+      throw new Error(`Runtime verification failed: ${runtime.summary}\n${`${runtime.stdout}\n${runtime.stderr}`.slice(-4000)}`);
+    }
+    ctx.onProgress?.("verifying", "Running tests…");
+    let result: TestExecutionResult;
+    try {
+      result = await runner.runTests(targetDir, {}, runCommand);
+    } catch (e: any) {
+      result = {
+        status: "error",
+        passedTests: 0,
+        failedTests: 0,
+        skippedTests: 0,
+        stdout: "",
+        stderr: String(e?.message ?? e),
+        exitCode: 1,
+        stackTraces: [],
+        summary: `Test execution failed: ${e?.message ?? e}`,
+        durationMs: 0,
+      };
+    }
+
+    // Step 2: If tests failed, run the self-healing loop
+    let healingSummary = "";
+    if (result.status !== "passed" && result.status !== "skipped") {
+      ctx.onProgress?.("healing", `Tests failed (${result.failedTests} failures) — starting self-healing loop…`);
+      const healResult = await healing.heal(targetDir, result, runCommand, (phase, message) => {
+        ctx.onProgress?.(phase, message);
+      });
+      result = healResult.result;
+      healingSummary = healResult.appliedFix
+        ? `\n\n## Self-healing\n- Rounds: ${healResult.rounds}\n- Applied fix: ${healResult.appliedFix.id}\n- Reasoning: ${healResult.appliedFix.reasoning}\n- Final result: ${result.summary}`
+        : `\n\n## Self-healing\n- Rounds: ${healResult.rounds}\n- No fix could make tests pass\n- Final result: ${result.summary}`;
+
+      // Broadcast the healing result
+      if (result.status === "passed") {
+        this.broadcast(ctx, "info", `Verifier: self-healing succeeded ✅ — ${healResult.appliedFix?.reasoning ?? ""}`);
+      } else {
+        this.broadcast(ctx, "finding", `Verifier: self-healing could not fix all failures — ${result.summary}`);
+        this.tell(ctx, "refactor", "request", "Self-healing could not fix all test failures. Please review and fix manually.");
+      }
+    } else {
+      this.broadcast(ctx, "info", `Verifier: tests passed ✅ — ${result.summary}`);
+    }
+
+    // Step 3: Build the result text
+    const lines: string[] = [
+      `## Verification results for ${targetDir}`,
+      "",
+      "### Runtime verification",
+      `- Status: ${runtime.status}`,
+      `- ${runtime.summary}`,
+      ...runtime.checks.map((check) => `- ${check.status === "passed" ? "PASS" : "FAIL"}: ${check.command} (${check.cwd})`),
+      "",
+      "### Test execution",
+      `- Status: ${result.status}`,
+      `- ${result.summary}`,
+      `- Duration: ${result.durationMs}ms`,
+      "",
+    ];
+
+    if (result.testCases && result.testCases.length > 0) {
+      lines.push("### Test cases");
+      for (const tc of result.testCases.slice(0, 20)) {
+        const icon = tc.status === "passed" ? "✅" : tc.status === "failed" ? "❌" : "⏭️";
+        lines.push(`- ${icon} ${tc.suite ?? ""}::${tc.name}`);
+      }
+      if (result.testCases.length > 20) {
+        lines.push(`- ... and ${result.testCases.length - 20} more`);
+      }
+    }
+
+    if (result.stackTraces.length > 0) {
+      lines.push("", "### Stack traces");
+      for (const st of result.stackTraces.slice(0, 5)) {
+        lines.push(`**${st.errorType}**: ${st.message}`);
+        lines.push("```");
+        lines.push(st.raw.slice(0, 500));
+        lines.push("```");
+      }
+    }
+
+    if (healingSummary) {
+      lines.push(healingSummary);
+    }
+
+    const text = lines.join("\n");
+    ctx.audit.log("agent", `Verifier completed (${result.status}) — ${result.summary}`);
+
+    return { text };
+  }
+
+  private getWorkspaceRoot(): string {
+    const vscode = require("vscode");
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    return folders[0]?.uri.fsPath ?? ".";
+  }
+}

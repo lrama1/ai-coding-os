@@ -1,0 +1,14 @@
+.vscode/**
+.vscode-test/**
+out/**
+node_modules/**
+!node_modules/sql.js/**
+!node_modules/sql.js/dist/sql-wasm.wasm
+.gitignore
+tsconfig.json
+.eslintrc.js
+**/*.map
+**/*.ts
+tools/**
+tests/**
+src/ui/webview/**

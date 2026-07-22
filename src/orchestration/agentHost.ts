@@ -1,0 +1,1030 @@
+import * as vscode from "vscode";
+import * as path from "path";
+import { AgentConfig, AgentId, AgentInstance, CatalogAgentDefinition, CatalogAgentId, TaskGraph, TaskGraphNode, DiffEntry, FileCreation, ModelConfig, WorkerAgentId } from "../shared/types";
+import { DEFAULT_AGENTS } from "../shared/defaultAgents";
+import { listCatalogAgents } from "../shared/agentCatalog";
+import { IndexService } from "../indexing/indexService";
+import { ContextManager } from "../context/contextManager";
+import { ModelRouter } from "../llm/modelRouter";
+import { LlmClientFactory } from "../llm/llmClient";
+import { Guardrails } from "./guardrails";
+import { AuditLog } from "./auditLog";
+import { TaskGraphExecutor } from "./taskGraphExecutor";
+import { ToolRouter } from "./toolRouter";
+import { AgentMessageBus } from "./agentMessageBus";
+import { PermissionStore } from "./permissionStore";
+import { Agent, AgentRunContext, AgentRunResult, ConversationTurn } from "./agent";
+import { ArchitectAgent } from "./agents/architectAgent";
+import { RefactorAgent } from "./agents/refactorAgent";
+import { TestAgent } from "./agents/testAgent";
+import { DebuggerAgent } from "./agents/debuggerAgent";
+import { StyleAgent } from "./agents/styleAgent";
+import { NavigationAgent } from "./agents/navigationAgent";
+import { InlineAgent } from "./agents/inlineAgent";
+import { ScaffoldAgent } from "./agents/scaffoldAgent";
+import { VerifierAgent } from "./agents/verifierAgent";
+import { ReviewerAgent } from "./agents/reviewerAgent";
+
+interface PendingApprovalContinuation {
+  prompt: string;
+  targetDir?: string;
+  conversationHistory?: ConversationTurn[];
+  originalResult: string;
+  diffs?: DiffEntry[];
+  files?: FileCreation[];
+  taskGraph?: TaskGraph;
+}
+
+/**
+ * AgentHost — owns agent configs, dispatches prompts to agents,
+ * and coordinates the multi-agent execution flow.
+ *
+ * Pipeline:
+ *   1. Architect agent decomposes the prompt into a TaskGraph
+ *   2. TaskGraphExecutor schedules nodes (respecting dependsOn)
+ *   3. Each node is dispatched to its target agent
+ *   4. Diffs from Refactor/Test/Style agents are collected
+ *   5. Guardrails validate the combined diff set
+ *   6. User approves; changes applied; rollback snapshot created
+ */
+export class AgentHost implements vscode.Disposable {
+  private agents = new Map<AgentId, AgentConfig>();
+  private readonly agentImpls = new Map<AgentId, Agent>();
+  private readonly executor = new TaskGraphExecutor();
+  private readonly emitter = new vscode.EventEmitter<AgentConfig[]>();
+  readonly onAgentsChange = this.emitter.event;
+
+  /** Emitted when a task graph is produced (for the UI). */
+  private readonly graphEmitter = new vscode.EventEmitter<TaskGraph>();
+  readonly onTaskGraph = this.graphEmitter.event;
+
+  /** Emitted when a node's status changes (for the flow graph UI). */
+  private readonly nodeUpdateEmitter = new vscode.EventEmitter<TaskGraphNode>();
+  readonly onNodeUpdate = this.nodeUpdateEmitter.event;
+
+  /** Emitted when a message bus is created for a run (for the UI to show agent conversation). */
+  private readonly busEmitter = new vscode.EventEmitter<AgentMessageBus>();
+  readonly onMessageBus = this.busEmitter.event;
+
+  /** The target directory from the last scaffold run (for approval flow). */
+  private lastTargetDir: string | undefined;
+  private readonly permissions = new PermissionStore();
+  /** Run state retained between diff proposal and explicit user approval. */
+  private pendingApprovalContinuation: PendingApprovalContinuation | undefined;
+
+  /** Current task graph nodes (for live UI updates). */
+  private currentNodes: TaskGraphNode[] = [];
+
+  /** Get the current task graph nodes (for UI polling). */
+  getCurrentNodes(): TaskGraphNode[] {
+    return this.currentNodes;
+  }
+
+  /** Get the target directory from the last scaffold run. */
+  getLastTargetDir(): string | undefined {
+    return this.lastTargetDir;
+  }
+
+  constructor(
+    _ctx: vscode.ExtensionContext,
+    private indexService: IndexService,
+    private contextManager: ContextManager,
+    private modelRouter: ModelRouter,
+    private llmFactory: LlmClientFactory,
+    private guardrails: Guardrails,
+    private audit: AuditLog
+  ) {
+    this.executor.setAuditLog(audit);
+    for (const [id, cfg] of Object.entries(DEFAULT_AGENTS)) {
+      this.agents.set(id as AgentId, cfg);
+    }
+    // Register agent implementations
+    this.registerAgent(new ArchitectAgent());
+    this.registerAgent(new RefactorAgent());
+    this.registerAgent(new TestAgent());
+    this.registerAgent(new DebuggerAgent());
+    this.registerAgent(new StyleAgent());
+    this.registerAgent(new NavigationAgent());
+    this.registerAgent(new InlineAgent());
+    this.registerAgent(new ScaffoldAgent());
+    this.registerAgent(new VerifierAgent());
+    this.registerAgent(new ReviewerAgent());
+    this.load();
+  }
+
+  private registerAgent(impl: Agent): void {
+    this.agentImpls.set(impl.id, impl);
+  }
+
+  list(): AgentConfig[] {
+    return Array.from(this.agents.values());
+  }
+
+  listRoles(): CatalogAgentDefinition[] {
+    return listCatalogAgents();
+  }
+
+  get(id: AgentId): AgentConfig | undefined {
+    return this.agents.get(id);
+  }
+
+  save(agent: AgentConfig): void {
+    this.agents.set(agent.id as AgentId, agent);
+    this.persist();
+    this.emitter.fire(this.list());
+  }
+
+  /**
+   * Run a prompt through the multi-agent pipeline.
+   */
+  async runPrompt(opts: {
+    prompt: string;
+    agentId?: CatalogAgentId;
+    modelOverride?: ModelConfig;
+    onProgress?: (phase: string, message: string) => void;
+    conversationHistory?: ConversationTurn[];
+  }): Promise<{ result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string }> {
+    const roleId = opts.agentId ?? "auto";
+    let result: { result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string };
+    switch (roleId) {
+      case "auto":
+        result = await this.runArchitectPipeline({ ...opts, roleId });
+        break;
+      case "architect":
+        result = await this.runSingleAgent("architect", { ...opts, roleId });
+        break;
+      case "software-engineer":
+        result = await this.runSoftwareEngineer(opts);
+        break;
+      case "debugger":
+        result = await this.runSingleAgent("debugger", { ...opts, roleId });
+        break;
+      case "qa-engineer":
+        result = await this.runQaEngineer(opts);
+        break;
+      case "code-reviewer":
+        result = await this.runSingleAgent("reviewer", { ...opts, roleId });
+        break;
+      default:
+        throw new Error(`Unknown catalog role: ${roleId}`);
+    }
+    if (result.diffs?.some((diff) => !diff.approved)) {
+      this.pendingApprovalContinuation = {
+        prompt: opts.prompt,
+        targetDir: result.targetDir ?? this.lastTargetDir,
+        conversationHistory: opts.conversationHistory,
+        originalResult: result.result,
+        diffs: result.diffs,
+        files: result.files,
+        taskGraph: result.taskGraph,
+      };
+      this.audit.log("agent", "Run paused for diff approval; verification will resume after approved changes are applied");
+    } else {
+      this.pendingApprovalContinuation = undefined;
+    }
+    return result;
+  }
+
+  /**
+   * Continue a paused run after its proposed diffs were successfully applied.
+   * The verifier sees the real post-approval filesystem and may invoke its
+   * bounded self-healing loop if tests expose an implementation issue.
+   */
+  async resumeAfterApproval(onProgress?: (phase: string, message: string) => void): Promise<{
+    result: string;
+    diffs?: DiffEntry[];
+    files?: FileCreation[];
+    taskGraph?: TaskGraph;
+  }> {
+    const continuation = this.pendingApprovalContinuation;
+    if (!continuation) {
+      throw new Error("No paused agent run is waiting for approval.");
+    }
+    this.pendingApprovalContinuation = undefined;
+    onProgress?.("resuming", "Changes approved; resuming verification…");
+    this.audit.log("agent", "Approval received; resuming paused run with Verifier");
+
+    const verifierNode = continuation.taskGraph?.nodes.find((node) => node.agentId === "verifier");
+    if (verifierNode) {
+      verifierNode.status = "running";
+      verifierNode.logs.push("resumed after diff approval");
+      this.nodeUpdateEmitter.fire(verifierNode);
+    }
+    try {
+      const verification = await this.runSingleAgent("verifier", {
+        prompt: `The user approved and applied changes for this request. Resume the task by verifying the actual project state, running applicable tests/build checks, and reporting the result.\n\nOriginal request:\n${continuation.prompt}`,
+        targetDir: continuation.targetDir,
+        roleId: "qa-engineer",
+        conversationHistory: continuation.conversationHistory,
+        onProgress,
+        instance: verifierNode ? this.toAgentInstance(verifierNode) : undefined,
+      });
+      if (verifierNode) {
+        verifierNode.status = "done";
+        verifierNode.outputs = { text: verification.result };
+        verifierNode.logs.push("post-approval verification completed");
+        this.nodeUpdateEmitter.fire(verifierNode);
+      }
+      const appliedOriginal = continuation.originalResult
+        .replace(/## Proposed changes \((\d+) files — awaiting approval\)/, "## Applied changes ($1 files — written to disk)")
+        .replace("Approve or reject the proposed changes in the VS Code confirmation dialog.", "Changes were approved and applied; use the commands below to continue with the project.");
+      return {
+        result: `${appliedOriginal}\n\n---\n\n## Post-approval continuation\n${verification.result}`,
+        diffs: continuation.diffs?.map((diff) => ({ ...diff, approved: true })),
+        files: continuation.files,
+        taskGraph: continuation.taskGraph,
+      };
+    } catch (error: any) {
+      if (verifierNode) {
+        verifierNode.status = "failed";
+        verifierNode.logs.push(String(error?.message ?? error));
+        this.nodeUpdateEmitter.fire(verifierNode);
+      }
+      return this.proposeRuntimeRemediation(continuation, String(error?.message ?? error), onProgress);
+    }
+  }
+
+  /**
+   * A verifier diagnoses runtime failures but cannot edit code. Hand the
+   * failure to an implementation worker, then pause again for approval.
+   */
+  private async proposeRuntimeRemediation(
+    continuation: PendingApprovalContinuation,
+    failure: string,
+    onProgress?: (phase: string, message: string) => void
+  ): Promise<{ result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph }> {
+    onProgress?.("remediating", "Runtime verification failed; asking a Software Engineer to propose a fix…");
+    const remediationInstance: AgentInstance = {
+      instanceId: `runtime-remediation-${Date.now()}`,
+      workerId: "refactor",
+      roleId: "software-engineer",
+      nodeId: `runtime-remediation-${Date.now()}`,
+      displayName: "Runtime Failure Remediation Engineer",
+      domain: "integration",
+      readScopes: ["**"],
+      writeScopes: ["**"],
+    };
+    const remediation = await this.runSingleAgent("refactor", {
+      prompt: `A post-approval runtime verification failed. Diagnose the concrete failure and propose the smallest reliable code or configuration fix. Do not merely describe it; output diffs that resolve it.\n\nOriginal request:\n${continuation.prompt}\n\nRuntime failure:\n${failure.slice(0, 6000)}`,
+      targetDir: continuation.targetDir,
+      roleId: "software-engineer",
+      conversationHistory: continuation.conversationHistory,
+      onProgress,
+      instance: remediationInstance,
+    });
+    const remediationDiffs = remediation.diffs ?? [];
+    if (remediationDiffs.length === 0) {
+      throw new Error(`Runtime verification failed and the remediation worker proposed no changes.\n${failure}`);
+    }
+    const appliedOriginal = continuation.originalResult
+      .replace(/## Proposed changes \((\d+) files — awaiting approval\)/, "## Applied changes ($1 files — written to disk)")
+      .replace("Approve or reject the proposed changes in the VS Code confirmation dialog.", "Changes were approved and applied; use the commands below to continue with the project.");
+    const remediationResult = `${appliedOriginal}\n\n---\n\n## Runtime verification failure\n${failure}\n\n## Proposed remediation changes (${remediationDiffs.length} files — awaiting approval)\nA Software Engineer proposed a focused fix. Approve it to resume runtime verification.`;
+    this.pendingApprovalContinuation = {
+      prompt: continuation.prompt,
+      targetDir: continuation.targetDir,
+      conversationHistory: continuation.conversationHistory,
+      originalResult: remediationResult,
+      diffs: remediationDiffs,
+      files: remediation.files,
+      taskGraph: continuation.taskGraph,
+    };
+    this.audit.log("agent", `Runtime remediation proposed ${remediationDiffs.length} file change(s); awaiting approval`);
+    return {
+      result: remediationResult,
+      diffs: remediationDiffs,
+      files: remediation.files,
+      taskGraph: continuation.taskGraph,
+    };
+  }
+
+  /** Internal capability entry point for commands such as semantic navigation. */
+  async runWorkerPrompt(opts: {
+    prompt: string;
+    workerId: WorkerAgentId;
+    onProgress?: (phase: string, message: string) => void;
+    modelOverride?: ModelConfig;
+  }) {
+    return this.runSingleAgent(opts.workerId, {
+      prompt: opts.prompt,
+      onProgress: opts.onProgress,
+      modelOverride: opts.modelOverride,
+      roleId: opts.workerId === "debugger" ? "debugger" : "architect",
+    });
+  }
+
+  private async runSoftwareEngineer(opts: {
+    prompt: string;
+    modelOverride?: ModelConfig;
+    onProgress?: (phase: string, message: string) => void;
+    conversationHistory?: ConversationTurn[];
+  }) {
+    const hasWorkspace = (vscode.workspace.workspaceFolders?.length ?? 0) > 0;
+    const explicitlyNew = /\b(create|scaffold|generate)\s+(a\s+)?(new\s+)?(project|app|application|service|api|package|library)\b/i.test(opts.prompt);
+    const workerId: WorkerAgentId = !hasWorkspace || explicitlyNew ? "scaffold" : "refactor";
+    return this.runSingleAgent(workerId, { ...opts, roleId: "software-engineer" });
+  }
+
+  private async runQaEngineer(opts: {
+    prompt: string;
+    modelOverride?: ModelConfig;
+    onProgress?: (phase: string, message: string) => void;
+    conversationHistory?: ConversationTurn[];
+  }) {
+    const testResult = await this.runSingleAgent("test", { ...opts, roleId: "qa-engineer" });
+    const verifyPrompt = `Verify the project for this QA request:\n${opts.prompt}`;
+    const verifierResult = await this.runSingleAgent("verifier", {
+      ...opts,
+      prompt: verifyPrompt,
+      roleId: "qa-engineer",
+    });
+    return {
+      result: `${testResult.result}\n\n---\n\n## Verification\n${verifierResult.result}`,
+      diffs: testResult.diffs,
+      files: testResult.files,
+    };
+  }
+
+  /** Run a single agent (no task graph). Used for direct invocations. */
+  private async runSingleAgent(
+    agentId: AgentId,
+    opts: {
+      prompt: string;
+      modelOverride?: ModelConfig;
+      onProgress?: (phase: string, message: string) => void;
+      bus?: AgentMessageBus;
+      targetDir?: string;
+      conversationHistory?: ConversationTurn[];
+      roleId?: CatalogAgentId;
+      instance?: AgentInstance;
+    }
+  ): Promise<{ result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string }> {
+    const maxRecoveryAttempts = Math.max(
+      0,
+      vscode.workspace.getConfiguration("aiCodingOS.agents").get<number>("maxRecoveryAttempts", 3)
+    );
+    let attemptPrompt = opts.prompt;
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= maxRecoveryAttempts; attempt++) {
+      try {
+        return await this.runSingleAgentAttempt(agentId, { ...opts, prompt: attemptPrompt });
+      } catch (error: any) {
+        lastError = error;
+        const message = error?.message ?? String(error);
+        if (!this.isRecoverableWorkerFailure(message)) break;
+        if (attempt >= maxRecoveryAttempts) break;
+        const nextAttempt = attempt + 1;
+        this.audit.log("agent", `Worker ${opts.instance?.instanceId ?? agentId} failed attempt ${attempt + 1}/${maxRecoveryAttempts + 1}; requesting alternative solution`, {
+          error: message,
+        });
+        opts.onProgress?.("recovering", `${opts.instance?.displayName ?? agentId}: exploring alternative ${nextAttempt}/${maxRecoveryAttempts}…`);
+        attemptPrompt = this.buildRecoveryPrompt(opts.prompt, message, nextAttempt, maxRecoveryAttempts);
+      }
+    }
+    throw lastError;
+  }
+
+  /**
+   * Ask a worker to revisit a failed approach. The original task remains
+   * intact, while the failure context makes the next LLM completion reason
+   * explicitly about alternatives rather than blindly repeating itself.
+   */
+  private buildRecoveryPrompt(originalPrompt: string, failure: string, attempt: number, maxAttempts: number): string {
+    return `${originalPrompt}
+
+---
+
+## Recovery attempt ${attempt}/${maxAttempts}
+
+The previous approach failed with this error:
+
+
+
+${failure.slice(0, 4000)}
+
+Before responding, reason through why the previous approach failed and identify at least two viable alternatives. Choose the safest feasible alternative, then complete the original task using a materially different strategy. Do not repeat the failed approach. Respect all file scopes, tool permissions, and guardrail limits.`;
+  }
+
+  /** LLM request-contract/auth errors cannot be improved by another prompt. */
+  private isRecoverableWorkerFailure(message: string): boolean {
+    if (/LLM call failed.*\b(OpenAI|Anthropic|OpenRouter) error 4\d\d/i.test(message)) return false;
+    if (/Unsupported parameter|Missing API key|No Copilot models available|cancelled by user|Runtime verification failed/i.test(message)) return false;
+    return true;
+  }
+
+  /** Execute exactly one worker attempt. Recovery policy lives in runSingleAgent(). */
+  private async runSingleAgentAttempt(
+    agentId: AgentId,
+    opts: {
+      prompt: string;
+      modelOverride?: ModelConfig;
+      onProgress?: (phase: string, message: string) => void;
+      bus?: AgentMessageBus;
+      targetDir?: string;
+      conversationHistory?: ConversationTurn[];
+      roleId?: CatalogAgentId;
+      instance?: AgentInstance;
+    }
+  ): Promise<{ result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string }> {
+    const config = this.agents.get(agentId);
+    if (!config) throw new Error(`Unknown agent: ${agentId}`);
+    const impl = this.agentImpls.get(agentId);
+    if (!impl) throw new Error(`Agent ${agentId} not implemented`);
+
+    const tools = new ToolRouter(
+      agentId,
+      this.contextManager,
+      this.indexService,
+      this.audit,
+      this.permissions,
+      config.tools,
+      opts.instance,
+      opts.targetDir
+    );
+    const bus = opts.bus ?? new AgentMessageBus(this.audit);
+    const ctx: AgentRunContext = {
+      prompt: opts.prompt,
+      config,
+      tools,
+      llmFactory: this.llmFactory,
+      modelRouter: this.modelRouter,
+      guardrails: this.guardrails,
+      audit: this.audit,
+      modelOverride: opts.modelOverride,
+      onProgress: opts.onProgress,
+      bus,
+      selfId: agentId,
+      targetDir: opts.targetDir,
+      conversationHistory: opts.conversationHistory,
+      roleId: opts.roleId,
+      instance: opts.instance,
+      delegate: (targetId, targetPrompt) =>
+        this.runSingleAgent(targetId, { prompt: targetPrompt, onProgress: opts.onProgress, bus })
+          .then((r) => r.result),
+    };
+
+    const res: AgentRunResult = await impl.run(ctx);
+    const diffs = res.diffs ?? [];
+    const files = res.files ?? [];
+    if (agentId === "scaffold" && /scaffold cancelled/i.test(res.text)) {
+      throw new Error("Scaffold cancelled by user.");
+    }
+    // Log if scaffold produced text but no files (likely JSON parse failure)
+    if (agentId === "scaffold" && files.length === 0 && res.text.length > 100) {
+      this.audit.log("agent", `Scaffold: produced ${res.text.length} chars of text but 0 files were parsed. Check log for parse errors.`);
+    }
+    // Convert file creations to diffs for unified guardrail validation
+    // (a "create" is just a diff where before="" and after=content)
+    const fileDiffs = files.map((f) => ({
+      filePath: f.path,
+      before: "",
+      after: f.content,
+      approved: false,
+    }));
+    const allDiffs = [...diffs, ...fileDiffs];
+    if (this.workerMustProduceChanges(agentId) && allDiffs.length === 0) {
+      throw new Error(`Worker ${opts.instance?.instanceId ?? agentId} proposed no file changes for an implementation task.`);
+    }
+    if (opts.instance) this.assertDiffScopes(allDiffs, opts.instance, ctx.targetDir);
+    this.audit.log("agent", `Agent ${agentId}: ${diffs.length} diffs + ${fileDiffs.length} fileDiffs = ${allDiffs.length} total`);
+    if (allDiffs.length > 0) {
+      try {
+        const validation = await this.guardrails.validate(allDiffs, agentId);
+        if (!validation.allowed) {
+          throw new Error(`Guardrails blocked the proposed changes: ${validation.reason ?? "policy violation"}`);
+        }
+      } catch (e: any) {
+        this.audit.log("agent", `Agent ${agentId}: guardrail validation error: ${e?.message ?? e}`);
+        throw e;
+      }
+    }
+    // For the Scaffold agent: write files to disk immediately so downstream
+    // agents (refactor/test/style) can read them. The user can rollback
+    // via the RollbackManager if they don't like the result.
+    if (files.length > 0 && agentId === "scaffold") {
+      const written = await this.guardrails.applyApproved(
+        files.map((f) => ({
+          filePath: f.path,
+          before: "",
+          after: f.content,
+          approved: true,
+        })),
+        ctx.targetDir
+      );
+      const failed = written.filter((w) => !w.ok);
+      if (failed.length > 0) {
+        this.audit.log("agent", `Scaffold: ${failed.length} file(s) failed to write`, {
+          errors: failed.map((f) => ({ filePath: f.filePath, error: f.error })),
+        });
+      } else {
+        this.audit.log("agent", `Scaffold: wrote ${written.length} files to disk`);
+      }
+      // Auto-add the generated project folder to the VS Code workspace.
+      // NOTE: We DO NOT call updateWorkspaceFolders here because adding the
+      // first workspace folder triggers an extension host restart, which
+      // would kill the running pipeline. The folder is added after the
+      // pipeline completes in runArchitectPipeline().
+      if (ctx.targetDir) {
+        this.audit.log("agent", `Scaffold: files written to ${ctx.targetDir} (will be added to workspace after pipeline completes)`);
+      }
+    }
+    this.audit.log("agent", `Agent ${agentId} completed`, {
+      resultLength: res.text.length,
+      diffs: diffs.length,
+      files: files.length,
+    });
+    // For scaffold runs, append the project location to the result text
+    const projectLocation = ctx.targetDir ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const resultText = files.length > 0 && agentId === "scaffold"
+      ? `${res.text}\n\n---\n\n## Project location\nFiles were written to: \`${projectLocation ?? "(unknown)"}\``
+      : res.text;
+    return { result: resultText, diffs: allDiffs, files, taskGraph: res.taskGraph, targetDir: ctx.targetDir };
+  }
+
+  private assertDiffScopes(diffs: DiffEntry[], instance: AgentInstance, targetDir?: string): void {
+    if (diffs.length === 0) return;
+    if (instance.writeScopes.length === 0) {
+      throw new Error(`Read-only worker ${instance.instanceId} proposed file changes`);
+    }
+    // Greenfield workers operate inside the scaffold target before that
+    // folder is added to VS Code's workspace. Prefer it over the current
+    // workspace root so absolute generated-project paths become client/**
+    // or server/** rather than remaining absolute paths.
+    const root = targetDir ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "";
+    const { minimatch } = require("../util/glob") as typeof import("../util/glob");
+    for (const diff of diffs) {
+      const relative = root && path.isAbsolute(diff.filePath)
+        ? path.relative(root, diff.filePath).replace(/\\/g, "/")
+        : diff.filePath.replace(/\\/g, "/");
+      const allowed = instance.writeScopes.some((scope) => scope === "**" || minimatch(relative, scope));
+      if (!allowed) {
+        throw new Error(`Worker ${instance.instanceId} proposed ${diff.filePath} outside write scopes: ${instance.writeScopes.join(", ")}`);
+      }
+    }
+  }
+
+  /** Workers whose primary responsibility is an edit must not silently succeed with no diff. */
+  private workerMustProduceChanges(agentId: AgentId): boolean {
+    return agentId === "refactor" || agentId === "style" || agentId === "inline" || agentId === "scaffold";
+  }
+
+  /** Full Architect → TaskGraph → multi-agent pipeline. */
+  private async runArchitectPipeline(opts: {
+    prompt: string;
+    modelOverride?: ModelConfig;
+    onProgress?: (phase: string, message: string) => void;
+    conversationHistory?: ConversationTurn[];
+    roleId?: CatalogAgentId;
+  }): Promise<{ result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string }> {
+    // Create a shared message bus for this run — all agents communicate through it
+    const bus = new AgentMessageBus(this.audit);
+    this.busEmitter.fire(bus);
+
+    // 1. Architect builds the graph (with access to the bus)
+    let architectResult;
+    try {
+      architectResult = await this.runSingleAgent("architect", { ...opts, bus });
+    } catch (e: any) {
+      const msg = e?.message ?? String(e);
+      this.audit.log("agent", `Architect pipeline FAILED: ${msg}`);
+      bus.dispose();
+      throw new Error(`Architect agent failed: ${msg}`);
+    }
+    const taskGraph = architectResult.taskGraph;
+    if (!taskGraph || taskGraph.nodes.length === 0) {
+      // No graph produced — return the architect's text directly
+      bus.dispose();
+      return { result: architectResult.result, diffs: architectResult.diffs };
+    }
+    // Note: graphEmitter.fire and executor callback are wired in step 1.7
+    // (after all graph manipulation is complete).
+
+    // 1.5. If there are multiple scaffold nodes, merge them into one.
+    //      The Architect sometimes produces several scaffold nodes for
+    //      different parts of the project (e.g. "scaffold frontend" +
+    //      "scaffold backend"). We merge their prompts into a single
+    //      scaffold node so the user is only prompted for a folder once.
+    const scaffoldNodes = taskGraph.nodes.filter((n) => n.agentId === "scaffold");
+    if (scaffoldNodes.length > 1) {
+      const mergedPrompt = scaffoldNodes
+        .map((n) => typeof n.inputs?.prompt === "string" ? n.inputs.prompt : "")
+        .filter(Boolean)
+        .join("\n\n---\n\n");
+      const firstScaffold = scaffoldNodes[0];
+      firstScaffold.inputs = { prompt: mergedPrompt };
+      const removeIds = new Set(scaffoldNodes.slice(1).map((n) => n.id));
+      taskGraph.nodes = taskGraph.nodes.filter((n) => !removeIds.has(n.id));
+      // Update dependsOn references
+      for (const node of taskGraph.nodes) {
+        if (node.dependsOn) {
+          node.dependsOn = node.dependsOn.filter((id) => !removeIds.has(id));
+        }
+      }
+      this.audit.log("agent", `Merged ${scaffoldNodes.length} scaffold nodes into one`);
+    }
+
+    // 1.6. If there's a scaffold node, make only root worker nodes depend
+    //      on it so files exist before work begins. Downstream nodes already
+    //      wait for those roots, so adding a direct scaffold edge to every
+    //      node creates redundant and confusing graph edges.
+    //      Also add a verifier node at the end to check the project works.
+    const scaffoldNodeIds = taskGraph.nodes
+      .filter((n) => n.agentId === "scaffold")
+      .map((n) => n.id);
+    if (scaffoldNodeIds.length > 0) {
+      for (const node of taskGraph.nodes) {
+        if (node.agentId === "scaffold") continue;
+        if ((node.dependsOn?.length ?? 0) > 0) continue;
+        node.dependsOn = [];
+        for (const sid of scaffoldNodeIds) {
+          node.dependsOn.push(sid);
+        }
+      }
+      // Add a verifier node that depends on all other nodes
+      const hasVerifier = taskGraph.nodes.some((n) => n.agentId === "verifier");
+      if (!hasVerifier) {
+        const allOtherIds = taskGraph.nodes.map((n) => n.id);
+        taskGraph.nodes.push({
+          id: `node-verify-${Date.now()}`,
+          type: "verify",
+          agentId: "verifier" as const,
+          instanceId: `verifier-${Date.now()}`,
+          roleId: "qa-engineer",
+          domain: "general",
+          displayName: "Verifier",
+          readScopes: ["**"],
+          writeScopes: [],
+          inputs: { prompt: "Verify the generated project works: install dependencies, build, and run tests." },
+          outputs: undefined,
+          status: "pending" as const,
+          logs: [],
+          dependsOn: allOtherIds,
+        });
+        this.audit.log("agent", `Added verifier node to task graph`);
+      }
+      this.removeRedundantDependencies(taskGraph);
+    }
+
+    // 1.7. Fire the task graph event AFTER all graph manipulation is complete,
+    //      so the flow graph shows the final graph (not the raw Architect output).
+    this.graphEmitter.fire(taskGraph);
+    this.currentNodes = taskGraph.nodes;
+    // Wire the executor's node update callback to fire our event
+    this.executor.setNodeUpdateCallback((node) => {
+      this.nodeUpdateEmitter.fire(node);
+    });
+    opts.onProgress?.("executing", `Executing ${taskGraph.nodes.length} task graph nodes…`);
+
+    // 2. Execute each node via the TaskGraphExecutor
+    //    All nodes share the same bus, so agents can talk to each other.
+    const allDiffs: DiffEntry[] = [];
+    const allFiles: FileCreation[] = [];
+    const outputs = new Map<string, string>();
+    const logs: string[] = [];
+    let scaffoldTargetDir: string | undefined;
+
+    this.validateTaskGraph(taskGraph);
+
+    await this.executor.execute(taskGraph, async (node) => {
+      const nodeAgentId = node.agentId as AgentId;
+      const instance = this.toAgentInstance(node);
+      const nodePrompt = typeof node.inputs?.prompt === "string" ? node.inputs.prompt : "";
+      // Inject upstream outputs into the prompt
+      let prompt = nodePrompt;
+      if (node.dependsOn && node.dependsOn.length > 0) {
+        const upstream = node.dependsOn
+          .map((id) => outputs.get(id))
+          .filter(Boolean)
+          .join("\n\n---\n\n");
+        if (upstream) prompt = `Upstream results:\n${upstream}\n\n---\n\nTask:\n${prompt}`;
+      }
+      opts.onProgress?.("executing", `Running ${instance.displayName}…`);
+      const res = await this.runSingleAgent(nodeAgentId, {
+        prompt,
+        onProgress: opts.onProgress,
+        bus,
+        targetDir: scaffoldTargetDir,
+        roleId: instance.roleId,
+        instance,
+        conversationHistory: opts.conversationHistory,
+      });
+      outputs.set(node.id, res.result);
+      if (res.targetDir) {
+        scaffoldTargetDir = res.targetDir;
+        this.lastTargetDir = res.targetDir;
+      }
+      logs.push(`[${node.id}] ${instance.displayName} (${nodeAgentId}): ${res.result.slice(0, 200)}`);
+      if (res.diffs) allDiffs.push(...res.diffs);
+      if (res.files) allFiles.push(...res.files);
+      node.outputs = { text: res.result };
+      node.logs.push(`completed: ${res.result.length} chars`);
+    });
+
+    // 3. Guardrails validate the combined diff set
+    //    Skip if any scaffold node exists (scaffold already wrote files
+    //    and individual agents already passed guardrails). Only validate
+    //    the combined set for non-scaffold pipelines.
+    const hasScaffoldNode = taskGraph.nodes.some((n) => n.agentId === "scaffold");
+    this.audit.log("agent", `Pipeline summary: allDiffs=${allDiffs.length}, allFiles=${allFiles.length}, hasScaffold=${hasScaffoldNode}`);
+    if (allDiffs.length > 0 && !hasScaffoldNode) {
+      const validation = await this.guardrails.validate(allDiffs, "architect");
+      if (!validation.allowed) {
+        throw new Error(`Guardrails blocked the combined changes: ${validation.reason ?? "policy violation"}`);
+      }
+    } else if (allDiffs.length > 0 && hasScaffoldNode) {
+      // For scaffold pipelines, just log the combined count without blocking
+      this.audit.log("guardrail", `Combined pipeline produced ${allDiffs.length} diffs (scaffold pipeline — skipping combined validation)`, {
+        files: allFiles.length,
+      });
+    }
+
+    // 3.5. Apply non-scaffold diffs to disk.
+    //      For non-scaffold pipelines (e.g. refactor adding a README),
+    //      the diffs passed guardrails but were never written to disk.
+    //      We apply them now so the user sees the changes immediately.
+    //      If requireApproval is true, we mark diffs as approved=false
+    //      and send them to the webview for user approval instead.
+    if (allDiffs.length > 0 && !hasScaffoldNode) {
+      const requireApproval = vscode.workspace
+        .getConfiguration("aiCodingOS.guardrails")
+        .get<boolean>("requireApproval", true);
+      const autoApproveLowRisk = vscode.workspace
+        .getConfiguration("aiCodingOS.guardrails")
+        .get<boolean>("autoApproveLowRisk", false);
+      const risk = this.guardrails.assessRisk(allDiffs);
+      const shouldAutoApply = !requireApproval || (autoApproveLowRisk && risk.level === "low");
+      if (shouldAutoApply) {
+        const approved = allDiffs.map((d) => ({ ...d, approved: true }));
+        const results = await this.guardrails.applyApproved(approved);
+        const okCount = results.filter((r) => r.ok).length;
+        const failCount = results.filter((r) => !r.ok).length;
+        this.audit.log("agent", `Applied ${okCount} diff(s) to disk${failCount ? `, ${failCount} failed` : ""}`);
+        // Mark diffs as applied so the summary reflects it
+        for (const d of allDiffs) d.approved = true;
+      } else {
+        this.audit.log("agent", `${allDiffs.length} diff(s) awaiting user approval (open Task Graph view to approve)`);
+      }
+    }
+
+    // 4. Summarize — include the agent conversation log
+    const conversation = bus.getAll();
+    const unsuccessfulNodes = taskGraph.nodes.filter((n) => n.status === "failed" || n.status === "skipped");
+    const developerNextSteps = this.buildDeveloperNextSteps(allDiffs, taskGraph, outputs);
+    const summary = [
+      "## Execution plan",
+      ...taskGraph.nodes.map((node) => `- ${node.displayName ?? node.id}: ${node.status}`),
+      "",
+      "## Task graph execution",
+      ...logs.map((l) => `- ${l}`),
+      ...(unsuccessfulNodes.length > 0
+        ? [
+            "",
+        "## Unsuccessful nodes",
+        ...unsuccessfulNodes.map((n) =>
+              `- ${n.id} (${n.agentId}): ${n.logs.slice(-2).join(" | ")}`
+            ),
+          ]
+        : []),
+      "",
+      ...(conversation.length > 0
+        ? [
+            "## Agent conversation",
+            ...conversation.map(
+              (m) => `- [${m.from} → ${m.to}] ${m.kind}: ${m.text}`
+            ),
+            "",
+          ]
+        : []),
+      allDiffs.length > 0
+        ? (allDiffs.every((d) => d.approved)
+            ? `## Applied changes (${allDiffs.length} files — written to disk)`
+            : `## Proposed changes (${allDiffs.length} files — awaiting approval)`)
+        : "## No file changes proposed",
+      "",
+      "## Developer next steps",
+      ...developerNextSteps.map((step) => `- ${step}`),
+      "",
+      ...(allFiles.length > 0 || hasScaffoldNode
+        ? [
+            `## Project location`,
+            `Files were written to: \`${scaffoldTargetDir ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "(unknown)"}\``,
+          ]
+        : []),
+    ].join("\n");
+
+    this.audit.log("agent", `Architect pipeline completed`, {
+      nodes: taskGraph.nodes.length,
+      diffs: allDiffs.length,
+      files: allFiles.length,
+      messages: conversation.length,
+    });
+
+    // 5. Add the scaffolded project folder to the VS Code workspace.
+    //    This is deferred until after the pipeline completes because adding
+    //    the first workspace folder triggers an extension host restart,
+    //    which would kill the running pipeline.
+    if (scaffoldTargetDir) {
+      await this.addFolderToWorkspace(scaffoldTargetDir);
+    }
+
+    bus.dispose();
+    return { result: summary, diffs: allDiffs, files: allFiles, taskGraph, targetDir: scaffoldTargetDir };
+  }
+
+  /** Create a concise, actionable developer handoff from worker output and changed manifests. */
+  private buildDeveloperNextSteps(diffs: DiffEntry[], taskGraph: TaskGraph, outputs: Map<string, string>): string[] {
+    const steps: string[] = [];
+    const pending = diffs.filter((diff) => !diff.approved);
+    if (pending.length > 0) {
+      steps.push("Approve or reject the proposed changes in the VS Code confirmation dialog.");
+    }
+
+    const commands = new Set<string>();
+    for (const diff of diffs) {
+      if (!/package\.json$/i.test(diff.filePath)) continue;
+      try {
+        const pkg = JSON.parse(diff.after);
+        for (const script of Object.keys(pkg.scripts ?? {})) {
+          if (/(?:init|seed|migrate).*(?:db|database)|(?:db|database).*(?:init|seed|migrate)/i.test(script)) {
+            const directory = path.dirname(diff.filePath).replace(/\\/g, "/");
+            commands.add(`${directory === "." ? "" : `in ${directory}: `}npm run ${script}`);
+          }
+        }
+      } catch {
+        // A malformed manifest is reported by runtime verification instead.
+      }
+    }
+    for (const output of outputs.values()) {
+      for (const match of output.matchAll(/\b(?:npm|pnpm|yarn)\s+run\s+[\w:-]+/g)) {
+        commands.add(match[0]);
+      }
+    }
+    for (const command of Array.from(commands).slice(0, 5)) {
+      steps.push(`Run ${command}.`);
+    }
+
+    if (taskGraph.nodes.some((node) => node.agentId === "verifier" && node.status === "done")) {
+      steps.push("Local build and verification checks completed; review the verifier output for stack-specific details.");
+    }
+    if (diffs.some((diff) => /README\.md$/i.test(diff.filePath))) {
+      steps.push("Review the updated README for project-specific setup and usage instructions.");
+    }
+    if (steps.length === 0) {
+      steps.push("Review the completed worker outputs and verifier report before taking further action.");
+    }
+    return steps;
+  }
+
+  private toAgentInstance(node: TaskGraphNode): AgentInstance {
+    return {
+      instanceId: node.instanceId ?? `${node.agentId}-${node.id}`,
+      workerId: node.agentId,
+      roleId: node.roleId ?? "auto",
+      nodeId: node.id,
+      displayName: node.displayName ?? node.agentId,
+      domain: node.domain ?? "general",
+      readScopes: node.readScopes ?? ["**"],
+      writeScopes: node.writeScopes ?? [],
+    };
+  }
+
+  /**
+   * Remove direct dependencies already implied by another dependency.
+   * Example: when backend and frontend both depend on scaffold, integration
+   * should depend on backend/frontend, not also directly on scaffold.
+   */
+  private removeRedundantDependencies(taskGraph: TaskGraph): void {
+    const byId = new Map(taskGraph.nodes.map((node) => [node.id, node]));
+    const dependsOnTransitively = (nodeId: string, ancestorId: string, seen = new Set<string>()): boolean => {
+      if (nodeId === ancestorId || seen.has(nodeId)) return nodeId === ancestorId;
+      seen.add(nodeId);
+      const node = byId.get(nodeId);
+      return (node?.dependsOn ?? []).some((dependency) => dependsOnTransitively(dependency, ancestorId, seen));
+    };
+    for (const node of taskGraph.nodes) {
+      const dependencies = node.dependsOn ?? [];
+      node.dependsOn = dependencies.filter(
+        (dependency) => !dependencies.some(
+          (other) => other !== dependency && dependsOnTransitively(other, dependency)
+        )
+      );
+    }
+  }
+
+  /** Validate dependencies, unique instances, and parallel write ownership. */
+  private validateTaskGraph(taskGraph: TaskGraph): void {
+    const nodeIds = new Set(taskGraph.nodes.map((node) => node.id));
+    const instances = new Set<string>();
+    for (const node of taskGraph.nodes) {
+      const instance = this.toAgentInstance(node);
+      if (instances.has(instance.instanceId)) {
+        throw new Error(`Duplicate worker instance ID: ${instance.instanceId}`);
+      }
+      instances.add(instance.instanceId);
+      for (const dependency of node.dependsOn ?? []) {
+        if (!nodeIds.has(dependency)) throw new Error(`Unknown dependency ${dependency} on node ${node.id}`);
+      }
+    }
+    // Nodes that can execute concurrently must not claim identical explicit
+    // write scopes. Wildcard/general scopes are permitted only for workers
+    // serialized by dependencies or for the integration/scaffold strategy.
+    for (let i = 0; i < taskGraph.nodes.length; i++) {
+      for (let j = i + 1; j < taskGraph.nodes.length; j++) {
+        const left = taskGraph.nodes[i];
+        const right = taskGraph.nodes[j];
+        const serialized = (left.dependsOn ?? []).includes(right.id) || (right.dependsOn ?? []).includes(left.id);
+        if (serialized) continue;
+        const overlap = (left.writeScopes ?? []).some((scope) => (right.writeScopes ?? []).includes(scope));
+        if (overlap && left.domain !== "integration" && right.domain !== "integration" && left.agentId !== "scaffold" && right.agentId !== "scaffold") {
+          throw new Error(`Parallel worker scopes overlap: ${left.instanceId} and ${right.instanceId}`);
+        }
+      }
+    }
+  }
+
+  /**
+   * Add a folder to the VS Code workspace and reveal it in the Explorer.
+   * If this is the first workspace folder (no existing workspace), VS Code
+   * will restart the extension host — this is safe to do after the pipeline
+   * completes, but would be fatal mid-pipeline.
+   */
+  private async addFolderToWorkspace(targetDir: string): Promise<void> {
+    const folderUri = vscode.Uri.file(targetDir);
+    const alreadyInWorkspace = vscode.workspace.workspaceFolders?.some(
+      (f) => f.uri.fsPath === targetDir
+    );
+    if (alreadyInWorkspace) {
+      this.audit.log("agent", `Scaffold: ${targetDir} already in workspace`);
+      return;
+    }
+    const added = vscode.workspace.updateWorkspaceFolders(
+      vscode.workspace.workspaceFolders?.length ?? 0,
+      0,
+      { uri: folderUri, name: path.basename(targetDir) }
+    );
+    if (added) {
+      this.audit.log("agent", `Scaffold: added ${targetDir} to workspace`);
+      // Reveal the new folder in the Explorer so the user sees it
+      try {
+        await vscode.commands.executeCommand("revealInExplorer", folderUri);
+      } catch {
+        // revealInExplorer may fail if the Explorer view isn't ready yet
+      }
+      // Try to open a key file so the user immediately sees the generated
+      // project content in the editor
+      const filesToTry = ["package.json", "README.md", "index.html", "main.py", "main.ts", "src/index.ts"];
+      for (const fname of filesToTry) {
+        const fileUri = vscode.Uri.joinPath(folderUri, fname);
+        try {
+          await vscode.workspace.fs.stat(fileUri);
+          await vscode.commands.executeCommand("vscode.open", fileUri);
+          break;
+        } catch {
+          // file doesn't exist — try the next one
+        }
+      }
+    } else {
+      this.audit.log("agent", `Scaffold: failed to add ${targetDir} to workspace`);
+    }
+  }
+
+  private load(): void {
+    try {
+      const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      if (!root) return;
+      const fs = require("fs");
+      const agentsDir = require("path").join(root, ".ai-coding", "agents");
+      if (fs.existsSync(agentsDir)) {
+        for (const f of fs.readdirSync(agentsDir)) {
+          if (!f.endsWith(".json")) continue;
+          const cfg = JSON.parse(fs.readFileSync(require("path").join(agentsDir, f), "utf8"));
+          if (cfg.id && Object.prototype.hasOwnProperty.call(DEFAULT_AGENTS, cfg.id)) {
+            this.agents.set(cfg.id as WorkerAgentId, { ...DEFAULT_AGENTS[cfg.id as WorkerAgentId], ...cfg });
+          } else if (cfg.id) {
+            this.audit.log("agent", `Ignored unknown persisted worker config: ${cfg.id}`);
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private persist(): void {
+    const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    if (!root) return;
+    const fs = require("fs");
+    const path = require("path");
+    const dir = path.join(root, ".ai-coding", "agents");
+    fs.mkdirSync(dir, { recursive: true });
+    for (const agent of this.agents.values()) {
+      fs.writeFileSync(path.join(dir, `${agent.id}.json`), JSON.stringify(agent, null, 2));
+    }
+  }
+
+  dispose(): void {
+    this.emitter.dispose();
+    this.graphEmitter.dispose();
+    this.busEmitter.dispose();
+  }
+}

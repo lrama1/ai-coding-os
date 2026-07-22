@@ -1,0 +1,377 @@
+{
+  "name": "ai-coding-os",
+  "displayName": "AI Coding OS",
+  "description": "Role-based agentic coding assistant with scoped parallel workers, workspace indexing, LLM routing, guardrails, and verification.",
+  "version": "0.1.0",
+  "publisher": "ai-coding-os",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other",
+    "Machine Learning",
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "aiCodingOS.openPrompt",
+        "title": "AI Coding OS: Open Prompt Panel",
+        "category": "AI Coding OS"
+      },
+      {
+        "command": "aiCodingOS.openContextPicker",
+        "title": "AI Coding OS: Open Context Picker",
+        "category": "AI Coding OS",
+        "icon": {
+          "light": "media/icons/folder-light.svg",
+          "dark": "media/icons/folder-dark.svg"
+        }
+      },
+      {
+        "command": "aiCodingOS.openAgentConfig",
+        "title": "AI Coding OS: Open Agent Config",
+        "category": "AI Coding OS",
+        "icon": {
+          "light": "media/icons/config-light.svg",
+          "dark": "media/icons/config-dark.svg"
+        }
+      },
+      {
+        "command": "aiCodingOS.openKeyManagement",
+        "title": "AI Coding OS: Open Key Management",
+        "category": "AI Coding OS"
+      },
+      {
+        "command": "aiCodingOS.openTaskGraph",
+        "title": "AI Coding OS: Open Task Graph",
+        "category": "AI Coding OS"
+      },
+      {
+        "command": "aiCodingOS.reindexWorkspace",
+        "title": "AI Coding OS: Re-index Workspace",
+        "category": "AI Coding OS",
+        "icon": {
+          "light": "media/icons/refresh-light.svg",
+          "dark": "media/icons/refresh-dark.svg"
+        }
+      },
+      {
+        "command": "aiCodingOS.scanEnvKeys",
+        "title": "AI Coding OS: Scan Environment for API Keys",
+        "category": "AI Coding OS"
+      },
+      {
+        "command": "aiCodingOS.createContextProfile",
+        "title": "AI Coding OS: Create Context Profile",
+        "category": "AI Coding OS"
+      },
+      {
+        "command": "aiCodingOS.activateContextProfile",
+        "title": "AI Coding OS: Activate Context Profile",
+        "category": "AI Coding OS"
+      },
+      {
+        "command": "aiCodingOS.contextToggle",
+        "title": "AI Coding OS: Toggle Context Path",
+        "category": "AI Coding OS",
+        "enablement": "view == aiCodingOS.context"
+      },
+      {
+        "command": "aiCodingOS.contextExclude",
+        "title": "Exclude from Context",
+        "category": "AI Coding OS",
+        "enablement": "viewItem == contextFolder || viewItem == contextFile"
+      },
+      {
+        "command": "aiCodingOS.contextSetAgentVisibility",
+        "title": "Set Agent Visibility…",
+        "category": "AI Coding OS",
+        "enablement": "viewItem == contextFolder"
+      },
+      {
+        "command": "aiCodingOS.runNavigation",
+        "title": "AI Coding OS: Semantic Search…",
+        "category": "AI Coding OS"
+      },
+      {
+        "command": "aiCodingOS.explainSubsystem",
+        "title": "AI Coding OS: Explain Subsystem…",
+        "category": "AI Coding OS"
+      },
+      {
+        "command": "aiCodingOS.traceSymbol",
+        "title": "AI Coding OS: Trace Symbol…",
+        "category": "AI Coding OS"
+      },
+      {
+        "command": "aiCodingOS.openFlowGraph",
+        "title": "AI Coding OS: Open Flow Graph",
+        "category": "AI Coding OS"
+      },
+      {
+        "command": "aiCodingOS.openSettings",
+        "title": "AI Coding OS: Open Settings",
+        "category": "AI Coding OS",
+        "icon": {
+          "light": "media/icons/settings-light.svg",
+          "dark": "media/icons/settings-dark.svg"
+        }
+      },
+      {
+        "command": "aiCodingOS.listModels",
+        "title": "AI Coding OS: List Available Models",
+        "category": "AI Coding OS"
+      },
+      {
+        "command": "aiCodingOS.showActiveProvider",
+        "title": "AI Coding OS: Show Active LLM Provider",
+        "category": "AI Coding OS"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "aiCodingOS.openAgentConfig",
+          "when": "view == aiCodingOS.agents",
+          "group": "navigation"
+        },
+        {
+          "command": "aiCodingOS.openContextPicker",
+          "when": "view == aiCodingOS.context",
+          "group": "navigation"
+        },
+        {
+          "command": "aiCodingOS.reindexWorkspace",
+          "when": "view == aiCodingOS.indexStatus",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "aiCodingOS.contextExclude",
+          "when": "view == aiCodingOS.context && (viewItem == contextFolder || viewItem == contextFile)"
+        },
+        {
+          "command": "aiCodingOS.contextSetAgentVisibility",
+          "when": "view == aiCodingOS.context && viewItem == contextFolder"
+        }
+      ]
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "aiCodingOS-explorer",
+          "title": "AI Coding OS",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "aiCodingOS-explorer": [
+        {
+          "type": "webview",
+          "id": "aiCodingOS.prompt",
+          "name": "Prompt",
+          "icon": "media/icon.svg",
+          "visibility": "visible"
+        },
+        {
+          "id": "aiCodingOS.context",
+          "name": "Context"
+        },
+        {
+          "id": "aiCodingOS.indexStatus",
+          "name": "Index Status"
+        },
+        {
+          "id": "aiCodingOS.agents",
+          "name": "Agents"
+        },
+        {
+          "type": "webview",
+          "id": "aiCodingOS.settings",
+          "name": "Settings",
+          "icon": "media/icon.svg",
+          "visibility": "visible"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "aiCodingOS.indexStatus",
+        "contents": "Indexing not started yet. Run 'AI Coding OS: Re-index Workspace' to begin.\n[Re-index Now](command:aiCodingOS.reindexWorkspace)"
+      },
+      {
+        "view": "aiCodingOS.context",
+        "contents": "No context profile active. The entire workspace is used by default.\n[Create Profile](command:aiCodingOS.createContextProfile)"
+      }
+    ],
+    "configuration": {
+      "title": "AI Coding OS",
+      "properties": {
+        "aiCodingOS.indexing.debounceMs": {
+          "type": "number",
+          "default": 400,
+          "description": "Debounce window (ms) for re-indexing on file changes."
+        },
+        "aiCodingOS.indexing.batchDebounceMs": {
+          "type": "number",
+          "default": 1000,
+          "description": "Debounce window (ms) for batch changes (e.g. git pull)."
+        },
+        "aiCodingOS.indexing.maxFiles": {
+          "type": "number",
+          "default": 50000,
+          "description": "Hard cap on number of files to index."
+        },
+        "aiCodingOS.indexing.excludeGlobs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "**/node_modules/**",
+            "**/.git/**",
+            "**/out/**",
+            "**/dist/**",
+            "**/build/**",
+            "**/.ai-coding/**"
+          ],
+          "description": "Glob patterns to exclude from indexing."
+        },
+        "aiCodingOS.indexing.embeddingsBackend": {
+          "type": "string",
+          "enum": [
+            "local-tfidf",
+            "none"
+          ],
+          "default": "local-tfidf",
+          "description": "Embeddings backend. 'local-tfidf' uses an in-process TF-IDF model; 'none' disables semantic search."
+        },
+        "aiCodingOS.copilot.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Use GitHub Copilot via the VS Code LM API when available."
+        },
+        "aiCodingOS.envKey.autoDetect": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically detect API keys in environment variables and route agents through the detected provider (OpenAI → OpenRouter → others) instead of Copilot. Set to false to always use Copilot."
+        },
+        "aiCodingOS.envScan.enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow the extension to scan environment variables for API keys. Requires explicit consent each session."
+        },
+        "aiCodingOS.guardrails.maxFilesPerChange": {
+          "type": "number",
+          "default": 20,
+          "description": "Maximum number of files an agent session may modify before guardrails block."
+        },
+        "aiCodingOS.guardrails.requireApproval": {
+          "type": "boolean",
+          "default": true,
+          "description": "Require explicit user approval before applying any diff."
+        },
+        "aiCodingOS.audit.log": {
+          "type": "boolean",
+          "default": true,
+          "description": "Write audit entries for model usage, agent actions, context selection, and applied diffs."
+        },
+        "aiCodingOS.defaults.maxTokens": {
+          "type": "number",
+          "default": 16000,
+          "description": "Default max tokens for LLM completions when not overridden per-agent."
+        },
+        "aiCodingOS.defaults.model": {
+          "type": "string",
+          "default": "",
+          "description": "Default LLM model for extension-internal tasks (not tied to a specific agent). Format: provider:modelId, e.g. 'openai:gpt-4o' or 'copilot:claude-3.5-sonnet'. If empty, uses Copilot or the first available API key."
+        },
+        "aiCodingOS.defaults.temperature": {
+          "type": "number",
+          "default": 0.2,
+          "description": "Default temperature for LLM completions when not overridden per-agent."
+        },
+        "aiCodingOS.defaults.timeoutMs": {
+          "type": "number",
+          "default": 120000,
+          "description": "Timeout in milliseconds for a single LLM completion call."
+        },
+        "aiCodingOS.indexing.autoIndexOnStartup": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically index the workspace when the extension activates."
+        },
+        "aiCodingOS.guardrails.autoApproveLowRisk": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically apply low-risk diffs without user approval. Risk level is computed from file count, sensitive paths, and deletion checks."
+        },
+        "aiCodingOS.guardrails.scaffoldMaxFiles": {
+          "type": "number",
+          "default": 100,
+          "description": "Maximum number of files the Scaffold agent may create in a single run."
+        },
+        "aiCodingOS.agents.parallelExecution": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run independent task graph nodes in parallel. Disable for sequential, deterministic execution."
+        },
+        "aiCodingOS.agents.maxRecoveryAttempts": {
+          "type": "number",
+          "default": 3,
+          "minimum": 0,
+          "maximum": 5,
+          "description": "Additional alternative-solution attempts after a worker fails. Each retry asks the worker to analyze the failure and take a materially different approach."
+        },
+        "aiCodingOS.runtimeVerification.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run safe local build, compile, and supported runtime checks during verification. Long-lived servers and browser UIs are not launched automatically."
+        },
+        "aiCodingOS.runtimeVerification.installDependencies": {
+          "type": "boolean",
+          "default": true,
+          "description": "Install missing dependencies before local runtime verification. Every command still requires approval."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./ && node tools/build-webview.mjs",
+    "watch": "tsc -p ./ --watch & node tools/build-webview.mjs --watch",
+    "watch-ext": "tsc -p ./ --watch",
+    "watch-webview": "node tools/build-webview.mjs --watch",
+    "lint": "eslint src --ext ts",
+    "test:unit": "mocha --require ts-node/register tests/**/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.6",
+    "@types/node": "^20.11.0",
+    "@types/react": "^18.2.55",
+    "@types/react-dom": "^18.2.19",
+    "@types/sql.js": "^1.4.11",
+    "@types/vscode": "^1.85.0",
+    "@vscode/test-electron": "^2.4.0",
+    "esbuild": "^0.20.0",
+    "mocha": "^10.2.0",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.3.3"
+  },
+  "dependencies": {
+    "@xyflow/react": "^12.3.0",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "sql.js": "^1.14.1",
+    "ts-morph": "^22.0.0"
+  }
+}

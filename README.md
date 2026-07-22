@@ -1,0 +1,98 @@
+# AI Coding OS
+
+A VS Code extension that provides multi-agent AI coding assistance with:
+
+- Full-workspace indexing (AST, symbols, call graph, TF-IDF embeddings)
+- Per-project context selection
+- Public role catalog (Auto / Team Lead, Architect, Software Engineer, Debugger, QA Engineer, Code Reviewer)
+- Dynamic scoped workers for frontend, backend, data, infrastructure, and integration tasks
+- Default safe local runtime verification for generated projects
+- Per-agent LLM selection (Copilot, OpenAI, Anthropic, OpenRouter)
+- Environment variable API key detection
+- Guardrails + diff approval
+- Audit logging
+
+## Status
+
+The extension includes indexing, context selection, role-based orchestration,
+dynamic worker instances, diff approval, verification, and execution flows.
+
+## Roles and internal workers
+
+The prompt selector exposes six stable roles. Auto / Team Lead builds an
+internal worker graph. For a full-stack request it can create separate
+Frontend and Backend Software Engineer instances, establish a shared contract,
+run them in parallel with non-overlapping write scopes, then run integration,
+QA, review, and verification phases.
+
+Existing worker IDs (`refactor`, `scaffold`, `test`, `navigation`, `style`,
+`inline`, `verifier`) remain internal and persisted for backward compatibility.
+
+## Runtime verification
+
+After generated changes are approved, the Verifier runs safe local checks by
+default, requesting permission for every command. Supported stacks include:
+
+- Node.js / TypeScript / JavaScript: installs missing dependencies, then runs
+  available `build` or `typecheck` scripts (or `node --check` for plain Node
+  entrypoints), followed by tests.
+- Python: installs `requirements.txt` dependencies when needed, compiles the
+  project with `python -m compileall`, then runs tests.
+- Go and Rust: run their native test commands, which compile and execute test
+  binaries.
+
+Long-lived servers and browser UIs are not started automatically because they
+require app-specific ports, readiness checks, and cleanup. Configure runtime
+verification in Settings with `aiCodingOS.runtimeVerification.enabled` and
+`aiCodingOS.runtimeVerification.installDependencies`.
+
+## Build
+
+```bash
+npm install
+npm run compile        # tsc + webview bundle
+npm run watch         # watch both
+npm run typecheck     # type-check only
+```
+
+Press <kbd>F5</kbd> in VS Code to launch an Extension Development Host with
+the extension loaded.
+
+## Commands
+
+| Command | Description |
+|---|---|
+| `AI Coding OS: Open Prompt Panel` | Main prompt UI |
+| `AI Coding OS: Open Context Picker` | Manage context profiles |
+| `AI Coding OS: Open Agent Config` | Configure agents |
+| `AI Coding OS: Open Key Management` | Manage API keys |
+| `AI Coding OS: Open Task Graph` | Task graph view (stub) |
+| `AI Coding OS: Re-index Workspace` | Force a full re-index |
+| `AI Coding OS: Scan Environment for API Keys` | Detect API keys in env vars |
+
+## Layout
+
+```
+.ai-coding/
+  indexes/<project>/
+    ast/
+    symbols.sqlite
+    graph.sqlite
+    embeddings/
+    metadata.json
+  agents/<id>.json
+  context-profiles.json
+  audit.log
+```
+
+## Configuration
+
+See `package.json` `contributes.configuration` for all settings. Key ones:
+
+- `aiCodingOS.indexing.excludeGlobs` — glob patterns to skip
+- `aiCodingOS.indexing.embeddingsBackend` — `local-tfidf` (default) or `none`
+- `aiCodingOS.copilot.enabled` — use Copilot via VS Code LM API
+- `aiCodingOS.guardrails.maxFilesPerChange` — guardrail limit
+- `aiCodingOS.agents.maxRecoveryAttempts` — alternative-solution retries after a worker failure
+- `aiCodingOS.runtimeVerification.enabled` — run safe local verification checks
+- `aiCodingOS.audit.log` — write audit entries
