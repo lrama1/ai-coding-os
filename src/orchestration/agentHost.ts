@@ -86,7 +86,7 @@ export class AgentHost implements vscode.Disposable {
   }
 
   constructor(
-    _ctx: vscode.ExtensionContext,
+    private ctx: vscode.ExtensionContext,
     private indexService: IndexService,
     private contextManager: ContextManager,
     private modelRouter: ModelRouter,
@@ -95,6 +95,7 @@ export class AgentHost implements vscode.Disposable {
     private audit: AuditLog
   ) {
     this.executor.setAuditLog(audit);
+    this.lastTargetDir = this.ctx.workspaceState.get<string>("aiCodingOS.lastTargetDir");
     for (const [id, cfg] of Object.entries(DEFAULT_AGENTS)) {
       this.agents.set(id as AgentId, cfg);
     }
@@ -151,8 +152,16 @@ export class AgentHost implements vscode.Disposable {
       if (!targetDir) {
         return { result: "New project creation cancelled — no target folder was selected." };
       }
-      this.lastTargetDir = targetDir;
+      this.rememberTargetDir(targetDir);
       this.audit.log("agent", `New project target selected before planning: ${targetDir}`);
+    } else if (
+      (roleId === "auto" || roleId === "software-engineer") &&
+      this.lastTargetDir &&
+      require("fs").existsSync(this.lastTargetDir) &&
+      opts.conversationHistory?.some((turn) => turn.content.includes(this.lastTargetDir!))
+    ) {
+      targetDir = this.lastTargetDir;
+      this.audit.log("agent", `Using last generated project as follow-up target: ${targetDir}`);
     }
     let result: { result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string };
     switch (roleId) {
@@ -618,6 +627,11 @@ Before responding, reason through why the previous approach failed and identify 
     return /\b(create|build|generate|scaffold|start)\b[\s\S]{0,80}\b(app|application|project|service|api|package|library|website|site)\b/i.test(prompt);
   }
 
+  private rememberTargetDir(targetDir: string): void {
+    this.lastTargetDir = targetDir;
+    void this.ctx.workspaceState.update("aiCodingOS.lastTargetDir", targetDir);
+  }
+
   /** Select a separate target folder before planning a new project. */
   private async promptForNewProjectTarget(prompt: string): Promise<string | undefined> {
     const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -828,7 +842,7 @@ Before responding, reason through why the previous approach failed and identify 
       outputs.set(node.id, res.result);
       if (res.targetDir) {
         scaffoldTargetDir = res.targetDir;
-        this.lastTargetDir = res.targetDir;
+        this.rememberTargetDir(res.targetDir);
         // A model may have emitted absolute scope patterns before the folder
         // picker completed. Rebase remaining worker scopes onto the selected
         // target before they begin execution.

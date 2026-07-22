@@ -274,6 +274,9 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
     target: vscode.WebviewView | vscode.WebviewPanel
   ): Promise<void> {
     try {
+      // The context dropdown must affect the run, not only the tree view.
+      // A blank selection preserves a profile activated through commands.
+      if (msg.contextProfileId) this.deps.contextManager.setActive(msg.contextProfileId);
       const result = await this.deps.agentHost.runPrompt({
         prompt: msg.prompt,
         agentId: msg.agentId,
