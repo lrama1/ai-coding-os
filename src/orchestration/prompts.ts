@@ -55,6 +55,9 @@ Rules:
 - If separate workers must modify a shared manifest or configuration file,
   create a later integration worker for that file instead of overlapping their
   write scopes.
+- A frontend worker may own the root "package.json" only when there is no
+  separate integration worker. Do not assign the same root manifest to the
+  backend worker in parallel.
 - Establish shared API/data contracts before parallel frontend/backend nodes.
 - Add an integration node after parallel domain workers when their work must
   be connected. Shared root/config files belong to that integration node.

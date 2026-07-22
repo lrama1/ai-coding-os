@@ -952,6 +952,24 @@ Before responding, reason through why the previous approach failed and identify 
    * not fail merely because a planner emitted `**` for both domain workers.
    */
   private normalizeParallelWorkerScopes(taskGraph: TaskGraph): void {
+    // First make individual domain workers tolerant of common project layouts.
+    // Some models emit only "frontend/**" but then correctly need to update
+    // the root workspace manifest. Add canonical sibling paths up front;
+    // broad scopes are replaced rather than preserved.
+    for (const node of taskGraph.nodes) {
+      const canonical = this.canonicalDomainWriteScopes(node);
+      if (!canonical) continue;
+      const current = node.writeScopes ?? [];
+      const hasBroadScope = current.some((scope) => scope === "**" || scope === "src/**");
+      const normalized = hasBroadScope
+        ? canonical
+        : Array.from(new Set([...current, ...canonical]));
+      if (normalized.join("|") !== current.join("|")) {
+        node.writeScopes = normalized;
+        node.logs.push(`Write scope normalized to ${normalized.join(", ")}`);
+      }
+    }
+
     for (let i = 0; i < taskGraph.nodes.length; i++) {
       for (let j = i + 1; j < taskGraph.nodes.length; j++) {
         const left = taskGraph.nodes[i];
@@ -987,7 +1005,10 @@ Before responding, reason through why the previous approach failed and identify 
   }
 
   private canonicalDomainWriteScopes(node: TaskGraphNode): string[] | undefined {
-    if (node.domain === "frontend") return ["client/**", "frontend/**"];
+    // A frontend worker may own the root workspace manifest when no separate
+    // integration worker has claimed it. If another worker also claims it,
+    // normalizeParallelWorkerScopes serializes the conflicting work.
+    if (node.domain === "frontend") return ["client/**", "frontend/**", "package.json"];
     if (node.domain === "backend") return ["server/**", "backend/**"];
     if (node.domain === "data") return ["data/**", "db/**", "migrations/**"];
     return undefined;
