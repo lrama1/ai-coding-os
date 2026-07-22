@@ -88,7 +88,8 @@ export abstract class Agent {
   ): Promise<string> {
     const { config: modelConfig, source } = await ctx.modelRouter.resolve(
       ctx.config.modelConfig,
-      ctx.modelOverride
+      ctx.modelOverride,
+      { modelPinned: ctx.config.modelPinned }
     );
     // Log both configured and effective model when an override is active
     const configured = ctx.config.modelConfig;

@@ -21,14 +21,14 @@ const ENV_PROVIDER_PRIORITY: Provider[] = [
  */
 const PROVIDER_DEFAULT_MODELS: Record<Provider, Record<"cheap" | "balanced" | "expensive", string>> = {
   openai: {
-    cheap: "gpt-5.6-luna",
+    cheap: "gpt-5.6-terra",
     balanced: "gpt-5.6-terra",
-    expensive: "gpt-5.6-sol",
+    expensive: "gpt-5.6-terra",
   },
   openrouter: {
-    cheap: "openai/gpt-5.6-luna",
+    cheap: "openai/gpt-5.6-terra",
     balanced: "openai/gpt-5.6-terra",
-    expensive: "anthropic/claude-3.5-sonnet",
+    expensive: "openai/gpt-5.6-terra",
   },
   anthropic: {
     cheap: "claude-3-5-haiku-20241022",
@@ -46,9 +46,9 @@ const PROVIDER_DEFAULT_MODELS: Record<Provider, Record<"cheap" | "balanced" | "e
     expensive: "mistral-large-latest",
   },
   copilot: {
-    cheap: "copilot:gpt-4o-mini",
-    balanced: "copilot:gpt-4o",
-    expensive: "copilot:claude-3.5-sonnet",
+    cheap: "copilot:gpt-5.6-terra",
+    balanced: "copilot:gpt-5.6-terra",
+    expensive: "copilot:gpt-5.6-terra",
   },
 };
 
@@ -74,10 +74,14 @@ export class ModelRouter implements vscode.Disposable {
   /** Resolve the final ModelConfig to use for a given request. */
   async resolve(
     agentDefault: ModelConfig,
-    override?: ModelConfig
+    override?: ModelConfig,
+    options?: { modelPinned?: boolean }
   ): Promise<{ config: ModelConfig; source: string }> {
     if (override) return { config: override, source: "prompt-override" };
     if (agentDefault) {
+      if (options?.modelPinned) {
+        return { config: agentDefault, source: "user-pinned-agent-model" };
+      }
       // If an env API key is detected, override the provider to use it
       // instead of Copilot. This lets users with OPENAI_API_KEY set
       // automatically route all agents through OpenAI.
@@ -102,8 +106,8 @@ export class ModelRouter implements vscode.Disposable {
    * default (which might say "copilot:claude-3.5-sonnet" while the
    * effective model is "openai:gpt-4o" due to an env key).
    */
-  async resolveForDisplay(agentDefault: ModelConfig): Promise<{ config: ModelConfig; source: string }> {
-    return this.resolve(agentDefault);
+  async resolveForDisplay(agentDefault: ModelConfig, options?: { modelPinned?: boolean }): Promise<{ config: ModelConfig; source: string }> {
+    return this.resolve(agentDefault, undefined, options);
   }
 
   /**
@@ -111,7 +115,8 @@ export class ModelRouter implements vscode.Disposable {
    * provider detection result. If the cache hasn't been populated yet
    * (e.g. before the first resolve call), returns the raw agent default.
    */
-  resolveForDisplaySync(agentDefault: ModelConfig): { config: ModelConfig; source: string } {
+  resolveForDisplaySync(agentDefault: ModelConfig, options?: { modelPinned?: boolean }): { config: ModelConfig; source: string } {
+    if (options?.modelPinned) return { config: agentDefault, source: "user-pinned-agent-model" };
     if (this.cachedEnvProvider) {
       const overridden = this.applyEnvOverride(agentDefault, this.cachedEnvProvider);
       if (overridden) return { config: overridden, source: `env-${this.cachedEnvProvider}-override` };
@@ -167,7 +172,7 @@ export class ModelRouter implements vscode.Disposable {
       return {
         config: {
           provider: "copilot",
-          modelId: "copilot:gpt-4o",
+          modelId: "copilot:gpt-5.6-terra",
           temperature: 0.2,
           maxTokens: 16000,
           costTier: "balanced",
@@ -361,6 +366,7 @@ export class ModelRouter implements vscode.Disposable {
       if (out.length === 0) {
         // Fallback static list if LM API returns nothing
         out.push(
+          { provider: "copilot", modelId: "copilot:gpt-5.6-terra", displayName: "Copilot · GPT-5.6 Terra" },
           { provider: "copilot", modelId: "copilot:gpt-4o", displayName: "Copilot · GPT-4o" },
           { provider: "copilot", modelId: "copilot:gpt-4o-mini", displayName: "Copilot · GPT-4o mini" },
           { provider: "copilot", modelId: "copilot:claude-3.5-sonnet", displayName: "Copilot · Claude 3.5 Sonnet" }

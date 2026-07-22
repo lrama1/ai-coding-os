@@ -57,6 +57,7 @@ export class CopilotLlmClient implements LlmClient {
       models.find((m) => m.id === strippedId) ??
       models.find((m) => m.family === strippedId) ??
       models.find((m) => m.family?.includes(strippedId)) ??
+      models.find((m) => m.id.includes("gpt-5.6-terra") || m.family?.includes("gpt-5.6-terra")) ??
       models.find((m) => m.family?.includes("gpt-4o")) ??
       models[0];
 

@@ -34,6 +34,8 @@ export interface AgentConfig {
   id: string;
   displayName: string;
   modelConfig: ModelConfig;
+  /** Explicit user model choice; bypasses automatic env-provider routing. */
+  modelPinned?: boolean;
   tools: string[];
   memoryScopes: string[];
   visibility: string[]; // project / subsystem names

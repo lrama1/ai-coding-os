@@ -158,7 +158,7 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
     const out: Record<string, { provider: Provider; modelId: string; source: string }> = {};
     for (const a of agents) {
       try {
-        const { config, source } = await this.deps.modelRouter.resolveForDisplay(a.modelConfig);
+        const { config, source } = await this.deps.modelRouter.resolveForDisplay(a.modelConfig, { modelPinned: a.modelPinned });
         out[a.id] = { provider: config.provider, modelId: config.modelId, source };
       } catch {
         // ignore — fall back to raw config

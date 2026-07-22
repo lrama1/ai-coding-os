@@ -1254,26 +1254,50 @@ Before responding, reason through why the previous approach failed and identify 
   private load(): void {
     try {
       const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-      if (!root) return;
       const fs = require("fs");
-      const agentsDir = require("path").join(root, ".ai-coding", "agents");
-      if (fs.existsSync(agentsDir)) {
-        for (const f of fs.readdirSync(agentsDir)) {
-          if (!f.endsWith(".json")) continue;
-          const cfg = JSON.parse(fs.readFileSync(require("path").join(agentsDir, f), "utf8"));
-          if (cfg.id && Object.prototype.hasOwnProperty.call(DEFAULT_AGENTS, cfg.id)) {
-            this.agents.set(cfg.id as WorkerAgentId, { ...DEFAULT_AGENTS[cfg.id as WorkerAgentId], ...cfg });
-          } else if (cfg.id) {
-            this.audit.log("agent", `Ignored unknown persisted worker config: ${cfg.id}`);
+      const workspaceConfigs: unknown[] = [];
+      if (root) {
+        const agentsDir = require("path").join(root, ".ai-coding", "agents");
+        if (fs.existsSync(agentsDir)) {
+          for (const f of fs.readdirSync(agentsDir)) {
+            if (!f.endsWith(".json")) continue;
+            workspaceConfigs.push(JSON.parse(fs.readFileSync(require("path").join(agentsDir, f), "utf8")));
           }
         }
       }
+      // Workspace files remain supported, then global preferences win so a
+      // user-selected model follows them across reopened/multi-root sessions.
+      for (const config of workspaceConfigs) this.applyPersistedAgentConfig(config);
+      const globalConfigs = this.ctx.globalState.get<unknown[]>("aiCodingOS.agentConfigs", []);
+      for (const config of globalConfigs) this.applyPersistedAgentConfig(config);
     } catch {
       // ignore
     }
   }
 
+  private applyPersistedAgentConfig(value: unknown): void {
+    const config = value as Partial<AgentConfig>;
+    if (!config?.id || !Object.prototype.hasOwnProperty.call(DEFAULT_AGENTS, config.id)) {
+      if (config?.id) this.audit.log("agent", `Ignored unknown persisted worker config: ${config.id}`);
+      return;
+    }
+    const workerId = config.id as WorkerAgentId;
+    const defaultConfig = DEFAULT_AGENTS[workerId];
+    const modelDiffersFromDefault = Boolean(
+      config.modelConfig &&
+      (config.modelConfig.provider !== defaultConfig.modelConfig.provider || config.modelConfig.modelId !== defaultConfig.modelConfig.modelId)
+    );
+    this.agents.set(workerId, {
+      ...defaultConfig,
+      ...config,
+      modelConfig: { ...defaultConfig.modelConfig, ...config.modelConfig },
+      // Migrate older persisted custom model choices to pinned selections.
+      modelPinned: config.modelPinned ?? modelDiffersFromDefault,
+    });
+  }
+
   private persist(): void {
+    void this.ctx.globalState.update("aiCodingOS.agentConfigs", Array.from(this.agents.values()));
     const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     if (!root) return;
     const fs = require("fs");
