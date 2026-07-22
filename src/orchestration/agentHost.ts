@@ -145,16 +145,25 @@ export class AgentHost implements vscode.Disposable {
     conversationHistory?: ConversationTurn[];
   }): Promise<{ result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string }> {
     const roleId = opts.agentId ?? "auto";
+    let targetDir: string | undefined;
+    if ((roleId === "auto" || roleId === "software-engineer") && this.isExplicitNewProjectRequest(opts.prompt)) {
+      targetDir = await this.promptForNewProjectTarget(opts.prompt);
+      if (!targetDir) {
+        return { result: "New project creation cancelled — no target folder was selected." };
+      }
+      this.lastTargetDir = targetDir;
+      this.audit.log("agent", `New project target selected before planning: ${targetDir}`);
+    }
     let result: { result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string };
     switch (roleId) {
       case "auto":
-        result = await this.runArchitectPipeline({ ...opts, roleId });
+        result = await this.runArchitectPipeline({ ...opts, roleId, targetDir });
         break;
       case "architect":
         result = await this.runSingleAgent("architect", { ...opts, roleId });
         break;
       case "software-engineer":
-        result = await this.runSoftwareEngineer(opts);
+        result = await this.runSoftwareEngineer({ ...opts, targetDir });
         break;
       case "debugger":
         result = await this.runSingleAgent("debugger", { ...opts, roleId });
@@ -318,9 +327,10 @@ export class AgentHost implements vscode.Disposable {
     modelOverride?: ModelConfig;
     onProgress?: (phase: string, message: string) => void;
     conversationHistory?: ConversationTurn[];
+    targetDir?: string;
   }) {
     const hasWorkspace = (vscode.workspace.workspaceFolders?.length ?? 0) > 0;
-    const explicitlyNew = /\b(create|scaffold|generate)\s+(a\s+)?(new\s+)?(project|app|application|service|api|package|library)\b/i.test(opts.prompt);
+    const explicitlyNew = this.isExplicitNewProjectRequest(opts.prompt);
     const workerId: WorkerAgentId = !hasWorkspace || explicitlyNew ? "scaffold" : "refactor";
     return this.runSingleAgent(workerId, { ...opts, roleId: "software-engineer" });
   }
@@ -464,8 +474,8 @@ Before responding, reason through why the previous approach failed and identify 
     };
 
     const res: AgentRunResult = await impl.run(ctx);
-    const diffs = res.diffs ?? [];
-    const files = res.files ?? [];
+    const diffs = this.normalizeTargetDiffPaths(res.diffs ?? [], opts.targetDir);
+    const files = this.normalizeTargetFilePaths(res.files ?? [], opts.targetDir);
     if (agentId === "scaffold" && /scaffold cancelled/i.test(res.text)) {
       throw new Error("Scaffold cancelled by user.");
     }
@@ -563,9 +573,82 @@ Before responding, reason through why the previous approach failed and identify 
     }
   }
 
+  /**
+   * Models sometimes repeat the selected project folder in an otherwise
+   * relative path (for example "full-stack-02/client/App.tsx"). Since the
+   * host already resolves relative paths under targetDir, strip that duplicate
+   * first segment before scope validation and writes.
+   */
+  private normalizeTargetDiffPaths(diffs: DiffEntry[], targetDir?: string): DiffEntry[] {
+    return diffs.map((diff) => ({ ...diff, filePath: this.normalizeTargetPath(diff.filePath, targetDir) }));
+  }
+
+  private normalizeTargetFilePaths(files: FileCreation[], targetDir?: string): FileCreation[] {
+    return files.map((file) => ({ ...file, path: this.normalizeTargetPath(file.path, targetDir) }));
+  }
+
+  private normalizeTargetPath(filePath: string, targetDir?: string): string {
+    if (!targetDir) return filePath;
+    if (path.isAbsolute(filePath)) {
+      const relative = path.relative(targetDir, filePath).replace(/\\/g, "/");
+      // Keep outside-target absolute paths intact so scope validation rejects
+      // them; safely normalize paths that are already under the target.
+      if (relative && !relative.startsWith("../") && !path.isAbsolute(relative)) {
+        return this.normalizeTargetPath(relative, targetDir);
+      }
+      return filePath;
+    }
+    const normalized = filePath.replace(/\\/g, "/").replace(/^\.\//, "");
+    const targetName = path.basename(targetDir).toLowerCase();
+    const parts = normalized.split("/");
+    if (parts[0]?.toLowerCase() === targetName && parts.length > 1) {
+      const rewritten = parts.slice(1).join("/");
+      this.audit.log("agent", `Removed duplicated target folder from generated path: ${filePath} → ${rewritten}`);
+      return rewritten;
+    }
+    return filePath;
+  }
+
   /** Workers whose primary responsibility is an edit must not silently succeed with no diff. */
   private workerMustProduceChanges(agentId: AgentId): boolean {
     return agentId === "refactor" || agentId === "style" || agentId === "inline" || agentId === "scaffold";
+  }
+
+  private isExplicitNewProjectRequest(prompt: string): boolean {
+    return /\b(create|build|generate|scaffold|start)\b[\s\S]{0,80}\b(app|application|project|service|api|package|library|website|site)\b/i.test(prompt);
+  }
+
+  /** Select a separate target folder before planning a new project. */
+  private async promptForNewProjectTarget(prompt: string): Promise<string | undefined> {
+    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const defaultParent = workspaceRoot ? path.dirname(workspaceRoot) : require("os").homedir();
+    const selected = await vscode.window.showOpenDialog({
+      canSelectFiles: false,
+      canSelectFolders: true,
+      canSelectMany: false,
+      defaultUri: vscode.Uri.file(defaultParent),
+      openLabel: "Select parent folder",
+      title: "AI Coding OS — Select parent folder for the new project",
+    });
+    if (!selected?.[0]) return undefined;
+    const inferred = this.inferProjectName(prompt) ?? "new-project";
+    const name = await vscode.window.showInputBox({
+      prompt: "Project folder name",
+      placeHolder: "e.g. my-full-stack-app",
+      value: inferred,
+      validateInput: (value) => {
+        if (!value.trim()) return "Name cannot be empty";
+        return /^[a-zA-Z0-9-_]+$/.test(value) ? null : "Use only letters, numbers, hyphens, and underscores";
+      },
+    });
+    return name ? vscode.Uri.joinPath(selected[0], name).fsPath : undefined;
+  }
+
+  private inferProjectName(prompt: string): string | undefined {
+    const named = prompt.match(/(?:called|named)\s+["']?([a-zA-Z0-9-_]+)/i);
+    if (named) return named[1].toLowerCase();
+    const app = prompt.match(/([a-zA-Z0-9-_]+)\s+(?:app|project|application)/i);
+    return app?.[1]?.toLowerCase();
   }
 
   /** Full Architect → TaskGraph → multi-agent pipeline. */
@@ -575,6 +658,7 @@ Before responding, reason through why the previous approach failed and identify 
     onProgress?: (phase: string, message: string) => void;
     conversationHistory?: ConversationTurn[];
     roleId?: CatalogAgentId;
+    targetDir?: string;
   }): Promise<{ result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string }> {
     // Create a shared message bus for this run — all agents communicate through it
     const bus = new AgentMessageBus(this.audit);
@@ -592,12 +676,40 @@ Before responding, reason through why the previous approach failed and identify 
     }
     const taskGraph = architectResult.taskGraph;
     if (!taskGraph || taskGraph.nodes.length === 0) {
+      if (this.isExplicitNewProjectRequest(opts.prompt) && opts.targetDir) {
+        bus.dispose();
+        return this.runSingleAgent("scaffold", { ...opts, roleId: "software-engineer" });
+      }
       // No graph produced — return the architect's text directly
       bus.dispose();
       return { result: architectResult.result, diffs: architectResult.diffs };
     }
     // Note: graphEmitter.fire and executor callback are wired in step 1.7
     // (after all graph manipulation is complete).
+
+    // Defend against planner variance: an explicit new-project request must
+    // always enter the Scaffold flow, even if a model focused on the current
+    // workspace and emitted only refactor nodes.
+    if (this.isExplicitNewProjectRequest(opts.prompt) && !taskGraph.nodes.some((node) => node.agentId === "scaffold")) {
+      const scaffoldId = `node-scaffold-${Date.now()}`;
+      taskGraph.nodes.unshift({
+        id: scaffoldId,
+        type: "scaffold",
+        agentId: "scaffold",
+        instanceId: `scaffold-${Date.now()}`,
+        roleId: "software-engineer",
+        domain: "general",
+        displayName: "Scaffold New Project",
+        readScopes: ["**"],
+        writeScopes: ["**"],
+        inputs: { prompt: opts.prompt },
+        outputs: undefined,
+        status: "pending",
+        logs: ["Inserted by host because the user explicitly requested a new project."],
+        dependsOn: [],
+      });
+      this.audit.log("agent", "Inserted Scaffold node for explicit new-project request");
+    }
 
     // 1.5. If there are multiple scaffold nodes, merge them into one.
     //      The Architect sometimes produces several scaffold nodes for
@@ -686,7 +798,7 @@ Before responding, reason through why the previous approach failed and identify 
     const allFiles: FileCreation[] = [];
     const outputs = new Map<string, string>();
     const logs: string[] = [];
-    let scaffoldTargetDir: string | undefined;
+    let scaffoldTargetDir: string | undefined = opts.targetDir;
 
     this.validateTaskGraph(taskGraph);
 
