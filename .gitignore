@@ -2,7 +2,7 @@ out/
 dist/
 node_modules/
 .ai-coding/
-*.vsix
+#*.vsix
 .vscode-test/
 .DS_Store
 webview-bundle/

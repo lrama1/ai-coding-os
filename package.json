@@ -5,6 +5,14 @@
   "version": "0.1.0",
   "publisher": "ai-coding-os",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lrama1/ai-coding-os.git"
+  },
+  "bugs": {
+    "url": "https://github.com/lrama1/ai-coding-os/issues"
+  },
+  "homepage": "https://github.com/lrama1/ai-coding-os#readme",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -352,7 +360,9 @@
     "watch-webview": "node tools/build-webview.mjs --watch",
     "lint": "eslint src --ext ts",
     "test:unit": "mocha --require ts-node/register tests/**/*.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "package": "vsce package",
+    "package:dry-run": "vsce ls"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.6",
@@ -362,6 +372,7 @@
     "@types/sql.js": "^1.4.11",
     "@types/vscode": "^1.85.0",
     "@vscode/test-electron": "^2.4.0",
+    "@vscode/vsce": "^3.9.2",
     "esbuild": "^0.20.0",
     "mocha": "^10.2.0",
     "ts-node": "^10.9.2",

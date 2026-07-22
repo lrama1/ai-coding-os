@@ -61,6 +61,33 @@ npm run test:unit     # run unit tests
 Press <kbd>F5</kbd> in VS Code to launch an Extension Development Host with
 the extension loaded.
 
+## Package as a VSIX
+
+Inspect the files that will be included using the pinned local packager:
+
+```bash
+npm run package:dry-run
+```
+
+Create the installable VSIX package:
+
+```bash
+npm run package
+```
+
+The `package` script runs the extension prepublish build before creating the
+archive.
+
+This writes a file such as `ai-coding-os-0.1.0.vsix` to the repository root.
+Test it locally with either the VS Code command palette (**Extensions: Install
+from VSIX...**) or the command line:
+
+```bash
+code --install-extension .\ai-coding-os-0.1.0.vsix
+```
+
+The generated `.vsix` file is ignored by Git.
+
 ## Typical workflow
 
 1. Open a project folder and wait for indexing to finish.
