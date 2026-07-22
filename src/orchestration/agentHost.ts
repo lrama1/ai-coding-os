@@ -145,16 +145,25 @@ export class AgentHost implements vscode.Disposable {
     conversationHistory?: ConversationTurn[];
   }): Promise<{ result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string }> {
     const roleId = opts.agentId ?? "auto";
+    let targetDir: string | undefined;
+    if ((roleId === "auto" || roleId === "software-engineer") && this.isExplicitNewProjectRequest(opts.prompt)) {
+      targetDir = await this.promptForNewProjectTarget(opts.prompt);
+      if (!targetDir) {
+        return { result: "New project creation cancelled — no target folder was selected." };
+      }
+      this.lastTargetDir = targetDir;
+      this.audit.log("agent", `New project target selected before planning: ${targetDir}`);
+    }
     let result: { result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string };
     switch (roleId) {
       case "auto":
-        result = await this.runArchitectPipeline({ ...opts, roleId });
+        result = await this.runArchitectPipeline({ ...opts, roleId, targetDir });
         break;
       case "architect":
         result = await this.runSingleAgent("architect", { ...opts, roleId });
         break;
       case "software-engineer":
-        result = await this.runSoftwareEngineer(opts);
+        result = await this.runSoftwareEngineer({ ...opts, targetDir });
         break;
       case "debugger":
         result = await this.runSingleAgent("debugger", { ...opts, roleId });
@@ -318,6 +327,7 @@ export class AgentHost implements vscode.Disposable {
     modelOverride?: ModelConfig;
     onProgress?: (phase: string, message: string) => void;
     conversationHistory?: ConversationTurn[];
+    targetDir?: string;
   }) {
     const hasWorkspace = (vscode.workspace.workspaceFolders?.length ?? 0) > 0;
     const explicitlyNew = this.isExplicitNewProjectRequest(opts.prompt);
@@ -572,6 +582,39 @@ Before responding, reason through why the previous approach failed and identify 
     return /\b(create|build|generate|scaffold|start)\b[\s\S]{0,80}\b(app|application|project|service|api|package|library|website|site)\b/i.test(prompt);
   }
 
+  /** Select a separate target folder before planning a new project. */
+  private async promptForNewProjectTarget(prompt: string): Promise<string | undefined> {
+    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const defaultParent = workspaceRoot ? path.dirname(workspaceRoot) : require("os").homedir();
+    const selected = await vscode.window.showOpenDialog({
+      canSelectFiles: false,
+      canSelectFolders: true,
+      canSelectMany: false,
+      defaultUri: vscode.Uri.file(defaultParent),
+      openLabel: "Select parent folder",
+      title: "AI Coding OS — Select parent folder for the new project",
+    });
+    if (!selected?.[0]) return undefined;
+    const inferred = this.inferProjectName(prompt) ?? "new-project";
+    const name = await vscode.window.showInputBox({
+      prompt: "Project folder name",
+      placeHolder: "e.g. my-full-stack-app",
+      value: inferred,
+      validateInput: (value) => {
+        if (!value.trim()) return "Name cannot be empty";
+        return /^[a-zA-Z0-9-_]+$/.test(value) ? null : "Use only letters, numbers, hyphens, and underscores";
+      },
+    });
+    return name ? vscode.Uri.joinPath(selected[0], name).fsPath : undefined;
+  }
+
+  private inferProjectName(prompt: string): string | undefined {
+    const named = prompt.match(/(?:called|named)\s+["']?([a-zA-Z0-9-_]+)/i);
+    if (named) return named[1].toLowerCase();
+    const app = prompt.match(/([a-zA-Z0-9-_]+)\s+(?:app|project|application)/i);
+    return app?.[1]?.toLowerCase();
+  }
+
   /** Full Architect → TaskGraph → multi-agent pipeline. */
   private async runArchitectPipeline(opts: {
     prompt: string;
@@ -579,6 +622,7 @@ Before responding, reason through why the previous approach failed and identify 
     onProgress?: (phase: string, message: string) => void;
     conversationHistory?: ConversationTurn[];
     roleId?: CatalogAgentId;
+    targetDir?: string;
   }): Promise<{ result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string }> {
     // Create a shared message bus for this run — all agents communicate through it
     const bus = new AgentMessageBus(this.audit);
@@ -596,6 +640,10 @@ Before responding, reason through why the previous approach failed and identify 
     }
     const taskGraph = architectResult.taskGraph;
     if (!taskGraph || taskGraph.nodes.length === 0) {
+      if (this.isExplicitNewProjectRequest(opts.prompt) && opts.targetDir) {
+        bus.dispose();
+        return this.runSingleAgent("scaffold", { ...opts, roleId: "software-engineer" });
+      }
       // No graph produced — return the architect's text directly
       bus.dispose();
       return { result: architectResult.result, diffs: architectResult.diffs };
@@ -714,7 +762,7 @@ Before responding, reason through why the previous approach failed and identify 
     const allFiles: FileCreation[] = [];
     const outputs = new Map<string, string>();
     const logs: string[] = [];
-    let scaffoldTargetDir: string | undefined;
+    let scaffoldTargetDir: string | undefined = opts.targetDir;
 
     this.validateTaskGraph(taskGraph);
 

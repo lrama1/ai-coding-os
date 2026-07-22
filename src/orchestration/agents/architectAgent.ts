@@ -26,7 +26,10 @@ export class ArchitectAgent extends Agent {
     ctx.audit.log("agent", `Architect: context summary ready (${contextSummary.length} chars), calling LLM…`);
     ctx.onProgress?.("planning", "Architect calling LLM…");
     const peerMessages = this.formatPeerMessages(ctx);
-    const userPrompt = buildArchitectUserPrompt(`${peerMessages}${ctx.prompt}`, contextSummary);
+    const targetHint = ctx.targetDir
+      ? `\n\nNEW PROJECT TARGET: ${ctx.targetDir}\nCreate the requested project only under this separate target folder, not in the currently open workspace.`
+      : "";
+    const userPrompt = buildArchitectUserPrompt(`${peerMessages}${ctx.prompt}`, `${contextSummary}${targetHint}`);
     const text = await this.complete(ctx, ARCHITECT_SYSTEM, userPrompt);
 
     // Log the raw LLM response for debugging (truncated to 500 chars)
