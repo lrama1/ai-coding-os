@@ -5,6 +5,8 @@ import { ModelRouter } from "../llm/modelRouter";
 import { AgentHost } from "../orchestration/agentHost";
 import { Guardrails } from "../orchestration/guardrails";
 import { AuditLog } from "../orchestration/auditLog";
+import { LogChannel } from "./logChannel";
+import { FlowGraphViewProvider } from "./flowGraphViewProvider";
 import { HostMessage, WebviewMessage, Provider } from "../shared/types";
 import { MSG } from "../shared/constants";
 
@@ -15,6 +17,8 @@ interface Deps {
   agentHost: AgentHost;
   guardrails: Guardrails;
   audit: AuditLog;
+  logChannel: LogChannel;
+  flowGraphView: FlowGraphViewProvider;
 }
 
 /**
@@ -39,9 +43,12 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
       this.broadcast({ type: "context-profiles", profiles })
     );
     this.deps.agentHost.onAgentsChange(() => this.broadcastAgents());
-    // Forward audit log entries to the webview for the log panel
+    // Forward audit log entries to the webview for the log panel AND
+    // to the VS Code Output channel so logs appear in the standard
+    // Output panel (alongside Problems, Terminal, etc.).
     this.deps.audit.onEntry((entry) => {
       this.broadcast({ type: "audit-entry", category: entry.category, message: entry.message });
+      this.deps.logChannel.appendAudit(entry);
     });
   }
 
@@ -266,6 +273,25 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
       case MSG.REINDEX:
         await this.deps.indexService.reindexWorkspace();
         break;
+      case MSG.SHOW_LOG:
+        // Reveal the Output panel focused on our channel. preserveFocus
+        // keeps the user's current editor/view active unless they
+        // explicitly want to switch (the button click implies intent).
+        this.deps.logChannel.show(false);
+        break;
+      case MSG.LOG_LINE:
+        // Webview-originated log lines (e.g. "Running prompt with agent
+        // X") are forwarded to the Output channel so all logs live in
+        // one place alongside Problems/Terminal/etc.
+        this.deps.logChannel.appendLine(msg.line);
+        break;
+      case MSG.OPEN_FLOW_GRAPH:
+        if (this.deps.flowGraphView.hasGraph(msg.runId)) {
+          this.deps.flowGraphView.openOrReveal(msg.runId);
+        } else {
+          this.post(target, { type: "error", runId: msg.runId, message: "The Flow Graph for this conversation is no longer available." });
+        }
+        break;
     }
   }
 
@@ -278,15 +304,17 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
       // A blank selection preserves a profile activated through commands.
       if (msg.contextProfileId) this.deps.contextManager.setActive(msg.contextProfileId);
       const result = await this.deps.agentHost.runPrompt({
+        runId: msg.runId,
         prompt: msg.prompt,
         agentId: msg.agentId,
         modelOverride: msg.modelOverride,
         conversationHistory: msg.conversationHistory,
         onProgress: (phase, message) =>
-          this.post(target, { type: "prompt-progress", phase, message }),
+          this.post(target, { type: "prompt-progress", runId: msg.runId, phase, message }),
       });
       this.post(target, {
         type: "prompt-result",
+        runId: msg.runId,
         result: result.result,
         diffs: result.diffs,
         files: result.files,
@@ -331,12 +359,12 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
             });
             await this.resumeAfterApproval(target);
           }
-          // Reveal the first changed file in the Explorer
-          if (results.length > 0 && results[0].ok) {
-            try {
-              await vscode.commands.executeCommand("revealInExplorer", vscode.Uri.file(results[0].filePath));
-            } catch { /* ignore */ }
-          }
+          // NOTE: We intentionally do NOT reveal changed files in the
+          // Explorer or open them in the editor here. Doing so steals
+          // focus from the user's current view (e.g. the Flow Graph),
+          // which gives the false impression that the job is done. The
+          // applied files are visible in the Source Control / Explorer
+          // panels without forcing a view switch.
         } else if (choice === "Reject") {
           this.post(target, { type: "info", message: "Changes rejected." });
         }
@@ -344,7 +372,7 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
         // history for inline review via the expand/collapse buttons.
       }
     } catch (e: any) {
-      this.post(target, { type: "error", message: String(e?.message ?? e) });
+      this.post(target, { type: "error", runId: msg.runId, message: String(e?.message ?? e) });
     }
   }
 

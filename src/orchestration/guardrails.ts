@@ -3,6 +3,7 @@ import { DiffEntry } from "../shared/types";
 import { AuditLog } from "./auditLog";
 import { RollbackManager } from "./rollbackManager";
 import { assessRisk, RiskAssessment } from "./riskScoring";
+import { reconcileDiff } from "./diffReconciler";
 
 export { RiskAssessment } from "./riskScoring";
 
@@ -99,10 +100,25 @@ export class Guardrails {
           resolved = d.filePath;
         }
         const uri = vscode.Uri.file(resolved);
+
+        let current: string | undefined;
+        try {
+          current = Buffer.from(await vscode.workspace.fs.readFile(uri)).toString("utf8");
+        } catch {
+          current = undefined;
+        }
+
+        const reconciled = reconcileDiff(current, d);
+        if ("error" in reconciled) {
+          this.audit.log("diff", `Rejected diff for ${resolved}: ${reconciled.error}`, { sessionId });
+          out.push({ filePath: resolved, ok: false, error: reconciled.error });
+          continue;
+        }
+
         // Ensure parent directory exists
         await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(uri, ".."));
-        await vscode.workspace.fs.writeFile(uri, Buffer.from(d.after, "utf8"));
-        this.audit.log("diff", `Applied diff to ${resolved}`, { sessionId });
+        await vscode.workspace.fs.writeFile(uri, Buffer.from(reconciled.content, "utf8"));
+        this.audit.log("diff", `Applied diff to ${resolved} (${reconciled.mode})`, { sessionId });
         out.push({ filePath: resolved, ok: true });
       } catch (e: any) {
         const errMsg = String(e?.message ?? e);

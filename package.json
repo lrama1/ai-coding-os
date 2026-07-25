@@ -140,6 +140,11 @@
         "command": "aiCodingOS.showActiveProvider",
         "title": "AI Coding OS: Show Active LLM Provider",
         "category": "AI Coding OS"
+      },
+      {
+        "command": "aiCodingOS.showLog",
+        "title": "AI Coding OS: Show Log",
+        "category": "AI Coding OS"
       }
     ],
     "menus": {
@@ -348,6 +353,30 @@
           "type": "boolean",
           "default": true,
           "description": "Install missing dependencies before local runtime verification. Every command still requires approval."
+        },
+        "aiCodingOS.runtimeVerification.commandTimeoutMs": {
+          "type": "number",
+          "default": 120000,
+          "minimum": 1000,
+          "description": "Maximum time in milliseconds for each approved runtime verification command before it is terminated."
+        },
+        "aiCodingOS.context.maxTokens": {
+          "type": "number",
+          "default": 48000,
+          "minimum": 2000,
+          "description": "Approximate token budget for file contents sent to an agent. Files are ranked by relevance to the prompt and included in full until the budget is reached. Raise for large-context models, lower to reduce cost."
+        },
+        "aiCodingOS.tools.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Let agents call read-only workspace tools (read file, list files, search code, find symbol) while generating. Improves accuracy on existing codebases at the cost of extra model round-trips. Disable for single-shot completions."
+        },
+        "aiCodingOS.tools.maxTurns": {
+          "type": "number",
+          "default": 25,
+          "minimum": 2,
+          "maximum": 50,
+          "description": "Maximum model round-trips in an agent's tool-calling loop. Tools are withheld on the final turn so the agent must answer."
         }
       }
     }

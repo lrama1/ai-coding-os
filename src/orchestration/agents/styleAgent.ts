@@ -1,6 +1,7 @@
 import { Agent, AgentRunContext, AgentRunResult } from "../agent";
 import { DiffEntry } from "../../shared/types";
 import { STYLE_SYSTEM } from "../prompts";
+import { parseEditBlocks, toDiffEntries } from "../editBlocks";
 
 /**
  * StyleAgent — formatting, naming conventions, idioms.
@@ -10,45 +11,18 @@ export class StyleAgent extends Agent {
 
   async run(ctx: AgentRunContext): Promise<AgentRunResult> {
     ctx.onProgress?.("executing", "Style agent reviewing…");
-    const fileContext = await this.gatherContext(ctx);
-    const userPrompt = `${fileContext}\n\n---\n\nTask:\n${ctx.prompt}\n\nProduce the diffs JSON array.`;
-    const text = await this.complete(ctx, STYLE_SYSTEM, userPrompt);
+    const fileContext = await this.gatherRelevantContext(ctx);
+    const userPrompt = `${fileContext}\n\n---\n\nTask:\n${ctx.prompt}\n\nProduce the SEARCH/REPLACE blocks.`;
+    const text = await this.completeWithTools(ctx, STYLE_SYSTEM, userPrompt);
     const diffs = this.parseDiffs(text);
     ctx.audit.log("agent", `Style agent produced ${diffs.length} diffs`);
     return { text, diffs };
   }
 
-  private async gatherContext(ctx: AgentRunContext): Promise<string> {
-    const root = ctx.targetDir ?? (await this.getWorkspaceRoot()).fsPath;
-    let files: string[] = [];
-    try {
-      files = await ctx.tools.listFiles(root);
-    } catch {
-      // workspace not accessible
-    }
-    if (files.length === 0) {
-      return "(No existing files to read — the workspace may be empty or files were just created by the Scaffold agent and not yet indexed.)";
-    }
-    const subset = files.slice(0, 15);
-    const parts: string[] = [];
-    for (const f of subset) {
-      try {
-        const content = await ctx.tools.readFile(f);
-        parts.push(`### ${f}\n\`\`\`\n${content.slice(0, 1500)}\n\`\`\``);
-      } catch {
-        // skip
-      }
-    }
-    return parts.join("\n\n") || "(No files could be read.)";
-  }
-
-  private async getWorkspaceRoot() {
-    const vscode = require("vscode");
-    const folders = vscode.workspace.workspaceFolders ?? [];
-    return folders[0]?.uri ?? vscode.Uri.file(".");
-  }
-
   private parseDiffs(text: string): DiffEntry[] {
+    const blocks = parseEditBlocks(text);
+    if (blocks.length > 0) return toDiffEntries(blocks);
+
     const json = this.extractJson(text);
     if (!json) return [];
     try {

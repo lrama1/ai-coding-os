@@ -64,6 +64,7 @@ export class SettingsViewProvider implements vscode.WebviewViewProvider, vscode.
       "agents.maxRecoveryAttempts",
       "runtimeVerification.enabled",
       "runtimeVerification.installDependencies",
+      "runtimeVerification.commandTimeoutMs",
       "audit.log",
     ]) {
       settings[`aiCodingOS.${key}`] = cfg.get(key);

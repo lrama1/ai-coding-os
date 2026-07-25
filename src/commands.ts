@@ -8,6 +8,7 @@ import { SettingsViewProvider } from "./ui/settingsViewProvider";
 import { FlowGraphViewProvider } from "./ui/flowGraphViewProvider";
 import { AuditLog } from "./orchestration/auditLog";
 import { ContextTreeProvider } from "./ui/contextTreeProvider";
+import { LogChannel } from "./ui/logChannel";
 
 export interface Services {
   indexService: IndexService;
@@ -19,6 +20,7 @@ export interface Services {
   flowGraphView: FlowGraphViewProvider;
   contextTreeProvider: ContextTreeProvider;
   audit: AuditLog;
+  logChannel: LogChannel;
 }
 
 export class CommandHandlers {
@@ -33,8 +35,7 @@ export class CommandHandlers {
     this.registerCommand("aiCodingOS.openKeyManagement", () => this.svc.panelProvider.openKeyManagement());
     this.registerCommand("aiCodingOS.openTaskGraph", () => this.svc.panelProvider.openTaskGraph());
     this.registerCommand("aiCodingOS.openFlowGraph", () => { this.svc.flowGraphView.openOrReveal(); });
-    this.registerCommand("aiCodingOS.openSettings", () => this.svc.settingsViewProvider.openOrReveal());
-
+    this.registerCommand("aiCodingOS.openSettings", () => this.svc.settingsViewProvider.openOrReveal());    this.registerCommand("aiCodingOS.showLog", () => { this.svc.logChannel.show(false); });
     this.registerCommand("aiCodingOS.listModels", async () => {
       try {
         const models = await vscode.lm.selectChatModels();

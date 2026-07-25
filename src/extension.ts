@@ -15,12 +15,14 @@ import { FlowGraphViewProvider } from "./ui/flowGraphViewProvider";
 import { IndexStatusProvider } from "./ui/indexStatusProvider";
 import { AgentsTreeProvider } from "./ui/agentsTreeProvider";
 import { ContextTreeProvider } from "./ui/contextTreeProvider";
+import { LogChannel } from "./ui/logChannel";
 import { CommandHandlers } from "./commands";
 
 export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
   const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "";
 
   const audit = new AuditLog();
+  const logChannel = new LogChannel("AI Coding OS");
   const indexService = new IndexService(ctx);
   const contextManager = new ContextManager(root);
   const modelRouter = new ModelRouter(ctx);
@@ -34,18 +36,18 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
   const agentHost = new AgentHost(ctx, indexService, contextManager, modelRouter, llmFactory, guardrails, audit);
 
   // Wire task graph updates to the flow graph view
-  agentHost.onTaskGraph((graph) => {
-    flowGraphView.setTaskGraph(graph);
-    flowGraphView.openOrReveal(); // auto-open the flow graph when a task graph is created
+  agentHost.onTaskGraph(({ runId, graph }) => {
+    flowGraphView.setTaskGraph(runId, graph);
+    flowGraphView.openOrReveal(runId); // every executed prompt gets an immediately visible Flow Graph
   });
-  agentHost.onNodeUpdate(() => flowGraphView.updateNodes(agentHost.getCurrentNodes()));
+  agentHost.onNodeUpdate(({ runId, node }) => flowGraphView.updateNode(runId, node));
 
   // Wire agent messages to the flow graph view (for communication edges)
-  agentHost.onMessageBus((bus) => {
-    bus.onMessage((msg) => flowGraphView.addAgentMessage(msg));
+  agentHost.onMessageBus(({ runId, bus }) => {
+    bus.onMessage((msg) => flowGraphView.addAgentMessage(runId, msg));
   });
 
-  ctx.subscriptions.push(audit, indexService, contextManager, modelRouter, agentHost, testController, flowGraphView);
+  ctx.subscriptions.push(audit, logChannel, indexService, contextManager, modelRouter, agentHost, testController, flowGraphView);
 
   // Tree views
   const indexStatusProvider = new IndexStatusProvider(indexService);
@@ -75,6 +77,8 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
     agentHost,
     guardrails,
     audit,
+    logChannel,
+    flowGraphView,
   });
   ctx.subscriptions.push(
     vscode.window.registerWebviewViewProvider("aiCodingOS.prompt", sidebarProvider, {
@@ -103,6 +107,7 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
     flowGraphView,
     contextTreeProvider,
     audit,
+    logChannel,
   });
   commands.register();
 

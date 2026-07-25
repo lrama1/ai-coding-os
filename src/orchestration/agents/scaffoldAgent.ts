@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import { Agent, AgentRunContext, AgentRunResult } from "../agent";
 import { FileCreation } from "../../shared/types";
 import { SCAFFOLD_SYSTEM } from "../prompts";
+import { parseEditBlocks, toFileCreations } from "../editBlocks";
 
 /**
  * ScaffoldAgent — creates new projects, files, and directory structures.
@@ -73,7 +74,7 @@ export class ScaffoldAgent extends Agent {
       ? `\n\nFiles should be created under: ${ctx.targetDir}. Output paths RELATIVE to this folder only. Never prefix a path with the selected folder name (${require("path").basename(ctx.targetDir)}) and never output an absolute path.`
       : "";
 
-    const userPrompt = `${peerMessages}${contextSummary}${locationHint}\n\n---\n\nTask:\n${ctx.prompt}\n\nProduce the file creations JSON array.`;
+    const userPrompt = `${peerMessages}${contextSummary}${locationHint}\n\n---\n\nTask:\n${ctx.prompt}\n\nEmit each file as a SEARCH/REPLACE block with an empty SEARCH section.`;
     const text = await this.complete(ctx, SCAFFOLD_SYSTEM, userPrompt);
     const files = this.parseFileCreations(text, ctx.audit);
 
@@ -143,8 +144,23 @@ export class ScaffoldAgent extends Agent {
     return vscode.Uri.file(os.homedir());
   }
 
-  /** Parse the LLM's JSON output into FileCreation[]. Tolerates prose fences and truncation. */
+  /** Parse the LLM's output into FileCreation[]. Prefers SEARCH/REPLACE blocks, falls back to JSON. */
   private parseFileCreations(text: string, audit: import("../auditLog").AuditLog): FileCreation[] {
+    // Preferred: SEARCH/REPLACE blocks. Code is written verbatim rather than
+    // escaped into JSON strings, and truncation only costs the final block.
+    const blocks = parseEditBlocks(text);
+    if (blocks.length > 0) {
+      const created = toFileCreations(blocks);
+      const skipped = blocks.length - created.length;
+      audit.log(
+        "agent",
+        `Scaffold: parsed ${created.length} file(s) from ${blocks.length} edit block(s)` +
+          (skipped > 0 ? ` (${skipped} had a non-empty SEARCH and were skipped)` : "")
+      );
+      if (created.length > 0) return created;
+    }
+
+    // Legacy fallback: JSON array of file creations.
     const json = this.extractJson(text);
     if (!json) {
       audit.log("agent", `Scaffold: no JSON found in LLM output (length ${text.length})`);

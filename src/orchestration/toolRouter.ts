@@ -160,12 +160,20 @@ export class ToolRouter {
     }
     this.audit.log("agent", `${this.agentId} run ${cmdStr}`, { cwd });
     const { exec } = require("child_process") as typeof import("child_process");
+    const timeoutMs = Math.max(
+      1000,
+      vscode.workspace.getConfiguration("aiCodingOS.runtimeVerification").get<number>("commandTimeoutMs", 120000)
+    );
     return new Promise((resolve) => {
-      exec(cmdStr, { cwd, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
+      exec(cmdStr, { cwd, maxBuffer: 10 * 1024 * 1024, timeout: timeoutMs, windowsHide: true }, (err, stdout, stderr) => {
+        const timedOut = !!err && (err as any).killed && (err as any).signal === "SIGTERM";
+        if (timedOut) {
+          this.audit.log("agent", `${this.agentId} command timed out after ${timeoutMs}ms: ${cmdStr}`, { cwd });
+        }
         resolve({
-          exitCode: err ? (err as any).code ?? 1 : 0,
+          exitCode: err ? (typeof (err as any).code === "number" ? (err as any).code : 1) : 0,
           stdout: stdout?.toString() ?? "",
-          stderr: stderr?.toString() ?? "",
+          stderr: `${stderr?.toString() ?? ""}${timedOut ? `\nCommand timed out after ${timeoutMs}ms.` : ""}`,
         });
       });
     });

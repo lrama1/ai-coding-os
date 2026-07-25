@@ -75,6 +75,25 @@ export class ExecutionRunner {
       };
     }
 
+    // A package.json alone is enough for TypeScript adapter detection, but
+    // not enough to justify running `npm test`. Generated workspace roots
+    // often contain only `workspaces` metadata and no test runner. Treat
+    // that as "no tests" rather than a failure that starts self-healing.
+    if (adapter.language === "typescript" && !this.hasRunnableTypeScriptTests(cwd)) {
+      return {
+        status: "skipped",
+        passedTests: 0,
+        failedTests: 0,
+        skippedTests: 0,
+        stdout: "",
+        stderr: "",
+        exitCode: 0,
+        stackTraces: [],
+        summary: "No JavaScript/TypeScript test runner or test script is configured — skipping test execution.",
+        durationMs: 0,
+      };
+    }
+
     const testOpts: RunTestOptions = {
       cwd,
       testFile: opts?.testFile,
@@ -218,6 +237,22 @@ export class ExecutionRunner {
     );
   }
 
+  private hasRunnableTypeScriptTests(cwd: string): boolean {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(cwd, "package.json"), "utf8"));
+      const dependencies = { ...pkg.dependencies, ...pkg.devDependencies };
+      const testScript = pkg.scripts?.test;
+      return !!(
+        dependencies.vitest ||
+        dependencies.jest ||
+        dependencies["@jest/core"] ||
+        (typeof testScript === "string" && testScript.trim() && !/no test specified/i.test(testScript))
+      );
+    } catch {
+      return false;
+    }
+  }
+
   private buildRuntimeCommands(cwd: string, language: string, installDependencies: boolean): Array<{ command: string; args: string[] }> {
     if (language === "typescript") {
       const packagePath = path.join(cwd, "package.json");
@@ -228,7 +263,9 @@ export class ExecutionRunner {
         if (installDependencies && !fs.existsSync(path.join(cwd, "node_modules"))) {
           commands.push({ command: packageManager, args: packageManager === "npm" ? ["install"] : ["install"] });
         }
-        if (pkg.scripts?.build) commands.push({ command: packageManager, args: packageManager === "npm" ? ["run", "build"] : ["run", "build"] });
+        if (pkg.scripts?.build && this.isFiniteBuildScript(pkg.scripts.build)) {
+          commands.push({ command: packageManager, args: ["run", "build"] });
+        }
         else if (pkg.scripts?.typecheck) commands.push({ command: packageManager, args: packageManager === "npm" ? ["run", "typecheck"] : ["run", "typecheck"] });
         else {
           const entry = ["server.js", "index.js", "src/index.js"].find((file) => fs.existsSync(path.join(cwd, file)));
@@ -249,6 +286,22 @@ export class ExecutionRunner {
     }
     // Go and Rust test commands already compile and execute test binaries.
     return [];
+  }
+
+  /**
+   * Reject build scripts that plainly launch a long-lived development server.
+   * A generated project occasionally labels `vite`, `next dev`, or a watch
+   * command as "build"; the Verifier must never wait on those indefinitely.
+   */
+  private isFiniteBuildScript(script: unknown): script is string {
+    if (typeof script !== "string") return false;
+    const normalized = script.toLowerCase();
+    return !(
+      /(^|[;&|]\s*)vite(\s|$)/.test(normalized) ||
+      /\b(next|nuxt|astro)\s+dev\b/.test(normalized) ||
+      /\b(tsx|nodemon)\s+watch\b/.test(normalized) ||
+      /(^|\s)--watch(\s|$)/.test(normalized)
+    );
   }
 
   /** Register a custom adapter (for extensibility). */

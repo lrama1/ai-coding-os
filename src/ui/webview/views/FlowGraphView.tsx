@@ -27,6 +27,11 @@ export function FlowGraphView() {
       case "task-graph-update":
         setNodes(msg.nodes);
         break;
+      case "flow-graph-state":
+        setNodes(msg.snapshot.graph.nodes);
+        setMessages(msg.snapshot.messages);
+        setSelectedNodeId(undefined);
+        break;
       case "agent-message":
         setMessages((prev) => [...prev, msg.message]);
         break;

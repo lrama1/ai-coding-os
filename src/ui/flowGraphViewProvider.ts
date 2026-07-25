@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { HostMessage, TaskGraph, TaskGraphNode, AgentMessage } from "../shared/types";
+import { HostMessage, TaskGraph, TaskGraphNode, AgentMessage, FlowGraphSnapshot } from "../shared/types";
 
 /**
  * FlowGraphViewProvider — opens a real-time flow graph in the editor area
@@ -12,15 +12,21 @@ import { HostMessage, TaskGraph, TaskGraphNode, AgentMessage } from "../shared/t
  */
 export class FlowGraphViewProvider implements vscode.Disposable {
   private panel: vscode.WebviewPanel | undefined;
-  private currentNodes: TaskGraphNode[] = [];
-  private agentMessages: AgentMessage[] = [];
+  private readonly snapshots = new Map<string, FlowGraphSnapshot>();
+  private activeRunId: string | undefined;
 
   constructor(private ctx: vscode.ExtensionContext) {}
 
   /** Open (or reveal) the flow graph panel. */
-  openOrReveal(): vscode.WebviewPanel {
+  openOrReveal(runId?: string): vscode.WebviewPanel {
+    if (runId && this.snapshots.has(runId)) {
+      this.activeRunId = runId;
+    } else if (!this.activeRunId) {
+      this.activeRunId = Array.from(this.snapshots.keys()).at(-1);
+    }
     if (this.panel) {
       this.panel.reveal(vscode.ViewColumn.One);
+      this.postActiveSnapshot();
       return this.panel;
     }
     this.panel = vscode.window.createWebviewPanel(
@@ -39,39 +45,50 @@ export class FlowGraphViewProvider implements vscode.Disposable {
     // it is ready.
     this.panel.webview.onDidReceiveMessage((msg: { type?: string }) => {
       if (msg.type !== "webview-ready") return;
-      if (this.currentNodes.length > 0) {
-        this.post({ type: "task-graph-update", nodes: this.currentNodes });
-      }
-      for (const message of this.agentMessages) {
-        this.post({ type: "agent-message", message });
-      }
+      this.postActiveSnapshot();
     }, null, this.ctx.subscriptions);
     this.panel.onDidDispose(() => (this.panel = undefined), null, this.ctx.subscriptions);
     return this.panel;
   }
 
   /** Update the flow graph with the latest node statuses. */
-  updateNodes(nodes: TaskGraphNode[]): void {
-    this.currentNodes = nodes;
-    if (this.panel) {
-      this.post({ type: "task-graph-update", nodes });
-    }
+  updateNode(runId: string, node: TaskGraphNode): void {
+    const snapshot = this.snapshots.get(runId);
+    if (!snapshot) return;
+    const index = snapshot.graph.nodes.findIndex((candidate) => candidate.id === node.id);
+    if (index >= 0) snapshot.graph.nodes[index] = node;
+    else snapshot.graph.nodes.push(node);
+    if (this.activeRunId === runId) this.postActiveSnapshot();
   }
 
   /** Add an agent communication message (renders as a communication edge). */
-  addAgentMessage(msg: AgentMessage): void {
-    this.agentMessages.push(msg);
-    if (this.panel) {
+  addAgentMessage(runId: string, msg: AgentMessage): void {
+    const snapshot = this.snapshots.get(runId);
+    if (!snapshot) return;
+    snapshot.messages.push(msg);
+    if (this.activeRunId === runId) {
       this.post({ type: "agent-message", message: msg });
     }
   }
 
   /** Set a new task graph (resets the view). */
-  setTaskGraph(graph: TaskGraph): void {
-    this.currentNodes = graph.nodes;
-    if (this.panel) {
-      this.post({ type: "task-graph-update", nodes: graph.nodes });
-    }
+  setTaskGraph(runId: string, graph: TaskGraph): void {
+    const messages = this.snapshots.get(runId)?.messages ?? [];
+    this.snapshots.set(runId, { graph, messages });
+    this.activeRunId = runId;
+    if (this.panel) this.postActiveSnapshot();
+  }
+
+  /** Whether a retained graph exists for a conversation run. */
+  hasGraph(runId: string): boolean {
+    return this.snapshots.has(runId);
+  }
+
+  private postActiveSnapshot(): void {
+    if (!this.activeRunId) return;
+    const snapshot = this.snapshots.get(this.activeRunId);
+    if (!snapshot) return;
+    this.post({ type: "flow-graph-state", snapshot });
   }
 
   private post(msg: HostMessage): void {

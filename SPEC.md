@@ -294,7 +294,10 @@ interface NavigationAgent {
 - Model selector  
 - Advanced options  
 - Index preview  
-- History & templates  
+- History & templates
+- A run-scoped Flow Graph is created and opened for every executed prompt,
+  including questions and direct single-agent work
+- Each conversation header can reopen the retained Flow Graph for that run
 
 ### **11.2 Context Picker**
 - Workspace tree  

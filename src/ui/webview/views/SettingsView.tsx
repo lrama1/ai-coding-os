@@ -23,6 +23,7 @@ interface SettingsState {
   "aiCodingOS.agents.maxRecoveryAttempts": number;
   "aiCodingOS.runtimeVerification.enabled": boolean;
   "aiCodingOS.runtimeVerification.installDependencies": boolean;
+  "aiCodingOS.runtimeVerification.commandTimeoutMs": number;
   "aiCodingOS.audit.log": boolean;
 }
 
@@ -54,6 +55,7 @@ const DEFAULTS: SettingsState = {
   "aiCodingOS.agents.maxRecoveryAttempts": 3,
   "aiCodingOS.runtimeVerification.enabled": true,
   "aiCodingOS.runtimeVerification.installDependencies": true,
+  "aiCodingOS.runtimeVerification.commandTimeoutMs": 120000,
   "aiCodingOS.audit.log": true,
 };
 
@@ -291,6 +293,16 @@ export function SettingsView() {
             onChange={(e) => update("aiCodingOS.runtimeVerification.installDependencies", e.target.checked)}
           />
           Install missing dependencies before runtime checks
+        </label>
+        <label>
+          Command timeout (ms)
+          <input
+            type="number"
+            min="1000"
+            step="1000"
+            value={settings["aiCodingOS.runtimeVerification.commandTimeoutMs"]}
+            onChange={(e) => update("aiCodingOS.runtimeVerification.commandTimeoutMs", Math.max(1000, Number(e.target.value)))}
+          />
         </label>
         <p className="muted" style={{ fontSize: 11 }}>
           Commands always request permission. Long-lived servers and browser UIs are not launched automatically.

@@ -1,23 +1,24 @@
 import { Agent, AgentRunContext, AgentRunResult } from "../agent";
 import { DiffEntry } from "../../shared/types";
 import { REFACTOR_SYSTEM } from "../prompts";
+import { parseEditBlocks, toDiffEntries } from "../editBlocks";
 
 /**
  * RefactorAgent — makes code edits, migrations, multi-file changes.
  *
- * Reads files via the ToolRouter, asks the LLM for a JSON array of diffs,
- * and returns them for guardrail validation + user approval.
+ * Reads files via the ToolRouter, asks the LLM for SEARCH/REPLACE blocks,
+ * and returns them as diffs for guardrail validation + user approval.
  */
 export class RefactorAgent extends Agent {
   readonly id = "refactor" as const;
 
   async run(ctx: AgentRunContext): Promise<AgentRunResult> {
     ctx.onProgress?.("executing", "Refactor agent reading context…");
-    const fileContext = await this.gatherContext(ctx);
+    const fileContext = await this.gatherRelevantContext(ctx);
     // Inject peer messages so the agent knows what teammates have said
     const peerMessages = this.formatPeerMessages(ctx);
-    const userPrompt = `${peerMessages}${fileContext}\n\n---\n\nTask:\n${ctx.prompt}\n\nProduce the diffs JSON array.`;
-    const text = await this.complete(ctx, REFACTOR_SYSTEM, userPrompt);
+    const userPrompt = `${peerMessages}${fileContext}\n\n---\n\nTask:\n${ctx.prompt}\n\nProduce the SEARCH/REPLACE blocks.`;
+    const text = await this.completeWithTools(ctx, REFACTOR_SYSTEM, userPrompt);
     // Log raw LLM response for debugging (truncated)
     const preview = text.length > 500 ? text.slice(0, 500) + "…" : text;
     ctx.audit.log("agent", `Refactor raw LLM response (${text.length} chars): ${preview}`);
@@ -34,38 +35,13 @@ export class RefactorAgent extends Agent {
     return { text, diffs };
   }
 
-  private async gatherContext(ctx: AgentRunContext): Promise<string> {
-    // If targetDir is set (scaffold pipeline), read files from there
-    const root = ctx.targetDir ?? (await this.getWorkspaceRoot()).fsPath;
-    let files: string[] = [];
-    try {
-      files = await ctx.tools.listFiles(root);
-    } catch {
-      // workspace not accessible
-    }
-    if (files.length === 0) {
-      return "(No existing files to read — the workspace may be empty or files were just created by the Scaffold agent and not yet indexed.)";
-    }
-    const subset = files.slice(0, 20);
-    const parts: string[] = [];
-    for (const f of subset) {
-      try {
-        const content = await ctx.tools.readFile(f);
-        parts.push(`### ${f}\n\`\`\`\n${content.slice(0, 2000)}\n\`\`\``);
-      } catch {
-        // skip unreadable
-      }
-    }
-    return parts.join("\n\n") || "(No files could be read.)";
-  }
-
-  private async getWorkspaceRoot() {
-    const vscode = require("vscode");
-    const folders = vscode.workspace.workspaceFolders ?? [];
-    return folders[0]?.uri ?? vscode.Uri.file(".");
-  }
-
   private parseDiffs(text: string): DiffEntry[] {
+    // Preferred: SEARCH/REPLACE blocks. No escaping, and a truncated response
+    // still yields every block that completed before the cut.
+    const blocks = parseEditBlocks(text);
+    if (blocks.length > 0) return toDiffEntries(blocks);
+
+    // Legacy fallback: JSON array of diffs.
     const json = this.extractJson(text);
     if (!json) {
       console.log("[ai-coding-os] Refactor extractJson returned undefined");
