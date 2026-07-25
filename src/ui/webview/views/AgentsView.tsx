@@ -115,8 +115,8 @@ export function AgentsView() {
           })()}
           <ModelPicker
             models={models}
-            currentProvider={selected.modelConfig.provider}
-            currentModelId={selected.modelConfig.modelId}
+            currentProvider={(effectiveModels[selected.id]?.provider ?? selected.modelConfig.provider) as Provider}
+            currentModelId={effectiveModels[selected.id]?.modelId ?? selected.modelConfig.modelId}
             onPick={pickModel}
           />
           {models.length === 0 && !loadingModels && (
@@ -244,8 +244,17 @@ function ModelPicker(props: {
         className="model-select"
         value={currentValue}
         onChange={(e) => onPick(e.target.value)}
-        size={8}
       >
+        {/* Always render the current value first so the dropdown shows the
+            assigned model even before the model list loads or if it is
+            filtered out / not available. */}
+        {!filtered.some(
+          (m) => m.provider === currentProvider && m.modelId === currentModelId
+        ) && (
+          <option value={currentValue}>
+            [{providerLabel(currentProvider)}] {currentProvider}/{currentModelId}
+          </option>
+        )}
         {filtered.length === 0 && (
           <option value={currentValue} disabled>
             No models match "{query}"
@@ -255,23 +264,12 @@ function ModelPicker(props: {
           <optgroup key={g.provider} label={providerLabel(g.provider)}>
             {g.items.map((m) => (
               <option key={`${m.provider}:${m.modelId}`} value={`${m.provider}:${m.modelId}`}>
-                {m.displayName}
+                [{providerLabel(g.provider)}] {m.displayName}
                 {m.contextWindow ? ` (${Math.round(m.contextWindow / 1000)}K ctx)` : ""}
               </option>
             ))}
           </optgroup>
         ))}
-        {/* Ensure the current value is always selectable even if filtered out */}
-        {filtered.length > 0 &&
-          !filtered.some(
-            (m) => m.provider === currentProvider && m.modelId === currentModelId
-          ) && (
-            <optgroup label="(current)">
-              <option value={currentValue}>
-                {currentProvider}/{currentModelId}
-              </option>
-            </optgroup>
-          )}
       </select>
       <span className="muted model-count">
         {filtered.length} of {models.length} models

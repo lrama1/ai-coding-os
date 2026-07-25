@@ -370,8 +370,6 @@ th, td { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--bord
   color: var(--input-fg);
   font-size: 12px;
   border-radius: 2px;
-  min-height: 140px;
-  overflow-y: auto;
 }
 .model-select optgroup {
   font-style: normal;
