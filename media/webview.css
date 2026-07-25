@@ -210,6 +210,19 @@ button:disabled { opacity: 0.5; cursor: default; }
   font-size: 10px;
   flex-shrink: 0;
 }
+.history-graph-link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--vscode-textLink-foreground, #3794ff);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: none;
+}
+.history-graph-link:hover {
+  color: var(--vscode-textLink-activeForeground, #4daafc);
+  text-decoration: underline;
+}
 .history-item-body {
   padding: 6px 8px;
   border-top: 1px solid var(--border);
@@ -384,64 +397,24 @@ th, td { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--bord
   text-align: right;
 }
 
-/* Collapsible log panel */
-.log-panel {
-  border: 1px solid var(--border);
-  border-radius: 3px;
-  background: var(--input-bg);
-  flex-shrink: 0;
-}
-.log-panel summary {
+/* Log link — button that opens the VS Code Output panel */
+.log-link {
+  margin-top: 8px;
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 4px 8px;
-  cursor: pointer;
-  font-size: 11px;
-  color: var(--muted);
-  user-select: none;
-}
-.log-panel summary::-webkit-details-marker {
-  display: none;
-}
-.log-panel summary::before {
-  content: "▶";
-  display: inline-block;
-  margin-right: 6px;
-  font-size: 9px;
-  transition: transform 0.15s;
-}
-.log-panel[open] summary::before {
-  transform: rotate(90deg);
-}
-.log-actions {
-  display: flex;
-  gap: 4px;
+  justify-content: flex-end;
 }
 .log-btn {
   background: transparent;
   color: var(--muted);
   border: 1px solid var(--input-border);
-  padding: 1px 6px;
-  font-size: 10px;
+  padding: 2px 8px;
+  font-size: 11px;
   border-radius: 2px;
   cursor: pointer;
 }
 .log-btn:hover {
   background: var(--input-bg);
   color: var(--fg);
-}
-.log-content {
-  margin: 0;
-  padding: 6px 8px;
-  font-size: 10px;
-  font-family: var(--vscode-editor-font-family);
-  color: var(--fg);
-  white-space: pre-wrap;
-  word-wrap: break-word;
-  max-height: 200px;
-  overflow-y: auto;
-  border-top: 1px solid var(--border);
 }
 
 @keyframes pulse {

@@ -41,6 +41,15 @@ export interface ModelContract {
   supportsTemperature: boolean;
   /** Maximum output tokens the model supports */
   maxOutputTokens: number;
+  /**
+   * Whether tool calling must go through `/v1/responses` instead of
+   * `/v1/chat/completions`.
+   *
+   * OpenAI reasoning models reject function tools on `/v1/chat/completions`
+   * unless `reasoning_effort` is "none" — i.e. unless you turn off the very
+   * thing you picked the model for. `/v1/responses` supports both.
+   */
+  usesResponsesApiForTools?: boolean;
   /** Additional parameters to include in the request body (e.g. reasoning_effort) */
   additionalParams?: Record<string, any>;
 }
@@ -57,6 +66,7 @@ const OPENAI_REASONING_CONTRACT: ModelContract = {
   maxTokensParam: "max_completion_tokens",
   supportsTemperature: false,
   maxOutputTokens: 128000,
+  usesResponsesApiForTools: true,
 };
 
 /**
@@ -147,4 +157,21 @@ export function buildTemperatureParams(
   const contract = getModelContract(provider, modelId);
   if (!contract.supportsTemperature) return {};
   return { temperature };
+}
+
+/**
+ * Whether a tool-calling request for this model must use `/v1/responses`.
+ * Only meaningful for the OpenAI provider.
+ */
+export function usesResponsesApiForTools(provider: string, modelId: string): boolean {
+  return provider === "openai" && getModelContract(provider, modelId).usesResponsesApiForTools === true;
+}
+
+/** Output token limit for a model, after clamping the requested value. */
+export function clampMaxOutputTokens(
+  provider: string,
+  modelId: string,
+  requestedMaxTokens: number
+): number {
+  return Math.min(requestedMaxTokens, getModelContract(provider, modelId).maxOutputTokens);
 }

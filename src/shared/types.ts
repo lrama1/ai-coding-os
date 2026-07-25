@@ -150,6 +150,12 @@ export interface TaskGraph {
   createdAt: number;
 }
 
+/** Complete renderable state retained for one prompt's Flow Graph. */
+export interface FlowGraphSnapshot {
+  graph: TaskGraph;
+  messages: AgentMessage[];
+}
+
 /** A peer-to-peer message between agents (moved from agentMessageBus to avoid circular deps). */
 export interface AgentMessage {
   id: string;
@@ -215,11 +221,14 @@ export type WebviewMessage =
   | { type: "store-key"; provider: Provider; key: string }
   | { type: "remove-key"; provider: Provider }
   | { type: "validate-key"; provider: Provider; key: string }
-  | { type: "run-prompt"; prompt: string; contextProfileId?: string; agentId?: CatalogAgentId; modelOverride?: ModelConfig; conversationHistory?: Array<{ role: "user" | "assistant"; content: string; agentId?: string; timestamp?: number }> }
+  | { type: "run-prompt"; runId: string; prompt: string; contextProfileId?: string; agentId?: CatalogAgentId; modelOverride?: ModelConfig; conversationHistory?: Array<{ role: "user" | "assistant"; content: string; agentId?: string; timestamp?: number }> }
   | { type: "approve-diffs"; diffs: DiffEntry[]; approved: boolean }
   | { type: "reindex" }
   | { type: "request-settings" }
-  | { type: "save-settings"; settings: Record<string, any> };
+  | { type: "save-settings"; settings: Record<string, any> }
+  | { type: "show-log" }
+  | { type: "log-line"; line: string }
+  | { type: "open-flow-graph"; runId: string };
 
 export type HostMessage =
   | { type: "index-status"; status: IndexStatus }
@@ -228,12 +237,13 @@ export type HostMessage =
   | { type: "roles"; roles: CatalogAgentDefinition[] }
   | { type: "detected-keys"; keys: DetectedKey[] }
   | { type: "available-models"; models: AvailableModel[] }
-  | { type: "prompt-progress"; phase: string; message: string }
+  | { type: "prompt-progress"; runId?: string; phase: string; message: string }
   | { type: "audit-entry"; category: string; message: string }
-  | { type: "prompt-result"; result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph }
+  | { type: "prompt-result"; runId?: string; result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph }
   | { type: "diff-preview"; diffs: DiffEntry[] }
   | { type: "settings"; settings: Record<string, any> }
   | { type: "task-graph-update"; nodes: TaskGraphNode[] }
+  | { type: "flow-graph-state"; snapshot: FlowGraphSnapshot }
   | { type: "agent-message"; message: AgentMessage }
-  | { type: "error"; message: string }
+  | { type: "error"; runId?: string; message: string }
   | { type: "info"; message: string };

@@ -26,6 +26,7 @@ import { VerifierAgent } from "./agents/verifierAgent";
 import { ReviewerAgent } from "./agents/reviewerAgent";
 
 interface PendingApprovalContinuation {
+  runId: string;
   prompt: string;
   targetDir?: string;
   conversationHistory?: ConversationTurn[];
@@ -55,15 +56,15 @@ export class AgentHost implements vscode.Disposable {
   readonly onAgentsChange = this.emitter.event;
 
   /** Emitted when a task graph is produced (for the UI). */
-  private readonly graphEmitter = new vscode.EventEmitter<TaskGraph>();
+  private readonly graphEmitter = new vscode.EventEmitter<{ runId: string; graph: TaskGraph }>();
   readonly onTaskGraph = this.graphEmitter.event;
 
   /** Emitted when a node's status changes (for the flow graph UI). */
-  private readonly nodeUpdateEmitter = new vscode.EventEmitter<TaskGraphNode>();
+  private readonly nodeUpdateEmitter = new vscode.EventEmitter<{ runId: string; node: TaskGraphNode }>();
   readonly onNodeUpdate = this.nodeUpdateEmitter.event;
 
   /** Emitted when a message bus is created for a run (for the UI to show agent conversation). */
-  private readonly busEmitter = new vscode.EventEmitter<AgentMessageBus>();
+  private readonly busEmitter = new vscode.EventEmitter<{ runId: string; bus: AgentMessageBus }>();
   readonly onMessageBus = this.busEmitter.event;
 
   /** The target directory from the last scaffold run (for approval flow). */
@@ -139,18 +140,24 @@ export class AgentHost implements vscode.Disposable {
    * Run a prompt through the multi-agent pipeline.
    */
   async runPrompt(opts: {
+    runId?: string;
     prompt: string;
     agentId?: CatalogAgentId;
     modelOverride?: ModelConfig;
     onProgress?: (phase: string, message: string) => void;
     conversationHistory?: ConversationTurn[];
   }): Promise<{ result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string }> {
+    const runId = opts.runId ?? `run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const roleId = opts.agentId ?? "auto";
+    const initialGraph = this.createPromptGraph(runId, opts.prompt, roleId);
+    this.currentNodes = initialGraph.nodes;
+    this.graphEmitter.fire({ runId, graph: initialGraph });
     let targetDir: string | undefined;
     if ((roleId === "auto" || roleId === "software-engineer") && this.isExplicitNewProjectRequest(opts.prompt)) {
       targetDir = await this.promptForNewProjectTarget(opts.prompt);
       if (!targetDir) {
-        return { result: "New project creation cancelled — no target folder was selected." };
+        this.finishPromptGraph(runId, initialGraph, "skipped", "New project creation cancelled.");
+        return { result: "New project creation cancelled — no target folder was selected.", taskGraph: initialGraph };
       }
       this.rememberTargetDir(targetDir);
       this.audit.log("agent", `New project target selected before planning: ${targetDir}`);
@@ -164,30 +171,40 @@ export class AgentHost implements vscode.Disposable {
       this.audit.log("agent", `Using last generated project as follow-up target: ${targetDir}`);
     }
     let result: { result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string };
-    switch (roleId) {
-      case "auto":
-        result = await this.runArchitectPipeline({ ...opts, roleId, targetDir });
-        break;
-      case "architect":
-        result = await this.runSingleAgent("architect", { ...opts, roleId });
-        break;
-      case "software-engineer":
-        result = await this.runSoftwareEngineer({ ...opts, targetDir });
-        break;
-      case "debugger":
-        result = await this.runSingleAgent("debugger", { ...opts, roleId });
-        break;
-      case "qa-engineer":
-        result = await this.runQaEngineer(opts);
-        break;
-      case "code-reviewer":
-        result = await this.runSingleAgent("reviewer", { ...opts, roleId });
-        break;
-      default:
-        throw new Error(`Unknown catalog role: ${roleId}`);
+    try {
+      switch (roleId) {
+        case "auto":
+          result = await this.runArchitectPipeline({ ...opts, runId, roleId, targetDir });
+          break;
+        case "architect":
+          result = await this.runSingleAgent("architect", { ...opts, roleId });
+          break;
+        case "software-engineer":
+          result = await this.runSoftwareEngineer({ ...opts, targetDir });
+          break;
+        case "debugger":
+          result = await this.runSingleAgent("debugger", { ...opts, roleId });
+          break;
+        case "qa-engineer":
+          result = await this.runQaEngineer(opts);
+          break;
+        case "code-reviewer":
+          result = await this.runSingleAgent("reviewer", { ...opts, roleId });
+          break;
+        default:
+          throw new Error(`Unknown catalog role: ${roleId}`);
+      }
+    } catch (error: any) {
+      this.finishPromptGraph(runId, initialGraph, "failed", error?.message ?? String(error));
+      throw error;
+    }
+    if (!result.taskGraph) {
+      this.finishPromptGraph(runId, initialGraph, "done", "Prompt completed.", result.result);
+      result.taskGraph = initialGraph;
     }
     if (result.diffs?.some((diff) => !diff.approved)) {
       this.pendingApprovalContinuation = {
+        runId,
         prompt: opts.prompt,
         targetDir: result.targetDir ?? this.lastTargetDir,
         conversationHistory: opts.conversationHistory,
@@ -201,6 +218,52 @@ export class AgentHost implements vscode.Disposable {
       this.pendingApprovalContinuation = undefined;
     }
     return result;
+  }
+
+  /** Create a visible graph immediately for every top-level prompt. */
+  private createPromptGraph(runId: string, prompt: string, roleId: CatalogAgentId): TaskGraph {
+    const workerByRole: Record<CatalogAgentId, WorkerAgentId> = {
+      auto: "architect",
+      architect: "architect",
+      "software-engineer": "refactor",
+      debugger: "debugger",
+      "qa-engineer": "test",
+      "code-reviewer": "reviewer",
+    };
+    const workerId = workerByRole[roleId];
+    return {
+      id: runId,
+      createdAt: Date.now(),
+      nodes: [{
+        id: `${runId}-entry`,
+        type: roleId === "auto" ? "plan" : "task",
+        agentId: workerId,
+        instanceId: `${workerId}-${runId}`,
+        roleId,
+        domain: "general",
+        displayName: roleId === "auto" ? "Planning Workflow" : listCatalogAgents().find((role) => role.id === roleId)?.displayName ?? roleId,
+        inputs: { prompt },
+        status: "running",
+        logs: ["Prompt received; preparing execution."],
+        dependsOn: [],
+      }],
+    };
+  }
+
+  /** Complete the synthetic graph used by direct and graphless prompts. */
+  private finishPromptGraph(
+    runId: string,
+    graph: TaskGraph,
+    status: TaskGraphNode["status"],
+    log: string,
+    output?: string
+  ): void {
+    const node = graph.nodes[0];
+    node.status = status;
+    node.logs.push(log);
+    if (output !== undefined) node.outputs = { result: output };
+    this.currentNodes = graph.nodes;
+    this.nodeUpdateEmitter.fire({ runId, node });
   }
 
   /**
@@ -226,7 +289,7 @@ export class AgentHost implements vscode.Disposable {
     if (verifierNode) {
       verifierNode.status = "running";
       verifierNode.logs.push("resumed after diff approval");
-      this.nodeUpdateEmitter.fire(verifierNode);
+      this.nodeUpdateEmitter.fire({ runId: continuation.runId, node: verifierNode });
     }
     try {
       const verification = await this.runSingleAgent("verifier", {
@@ -241,7 +304,7 @@ export class AgentHost implements vscode.Disposable {
         verifierNode.status = "done";
         verifierNode.outputs = { text: verification.result };
         verifierNode.logs.push("post-approval verification completed");
-        this.nodeUpdateEmitter.fire(verifierNode);
+        this.nodeUpdateEmitter.fire({ runId: continuation.runId, node: verifierNode });
       }
       const appliedOriginal = continuation.originalResult
         .replace(/## Proposed changes \((\d+) files — awaiting approval\)/, "## Applied changes ($1 files — written to disk)")
@@ -256,7 +319,7 @@ export class AgentHost implements vscode.Disposable {
       if (verifierNode) {
         verifierNode.status = "failed";
         verifierNode.logs.push(String(error?.message ?? error));
-        this.nodeUpdateEmitter.fire(verifierNode);
+        this.nodeUpdateEmitter.fire({ runId: continuation.runId, node: verifierNode });
       }
       return this.proposeRuntimeRemediation(continuation, String(error?.message ?? error), onProgress);
     }
@@ -299,6 +362,7 @@ export class AgentHost implements vscode.Disposable {
       .replace("Approve or reject the proposed changes in the VS Code confirmation dialog.", "Changes were approved and applied; use the commands below to continue with the project.");
     const remediationResult = `${appliedOriginal}\n\n---\n\n## Runtime verification failure\n${failure}\n\n## Proposed remediation changes (${remediationDiffs.length} files — awaiting approval)\nA Software Engineer proposed a focused fix. Approve it to resume runtime verification.`;
     this.pendingApprovalContinuation = {
+      runId: continuation.runId,
       prompt: continuation.prompt,
       targetDir: continuation.targetDir,
       conversationHistory: continuation.conversationHistory,
@@ -667,6 +731,7 @@ Before responding, reason through why the previous approach failed and identify 
 
   /** Full Architect → TaskGraph → multi-agent pipeline. */
   private async runArchitectPipeline(opts: {
+    runId: string;
     prompt: string;
     modelOverride?: ModelConfig;
     onProgress?: (phase: string, message: string) => void;
@@ -676,7 +741,7 @@ Before responding, reason through why the previous approach failed and identify 
   }): Promise<{ result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string }> {
     // Create a shared message bus for this run — all agents communicate through it
     const bus = new AgentMessageBus(this.audit);
-    this.busEmitter.fire(bus);
+    this.busEmitter.fire({ runId: opts.runId, bus });
 
     // 1. Architect builds the graph (with access to the bus)
     let architectResult;
@@ -798,11 +863,12 @@ Before responding, reason through why the previous approach failed and identify 
 
     // 1.7. Fire the task graph event AFTER all graph manipulation is complete,
     //      so the flow graph shows the final graph (not the raw Architect output).
-    this.graphEmitter.fire(taskGraph);
+    taskGraph.id = opts.runId;
+    this.graphEmitter.fire({ runId: opts.runId, graph: taskGraph });
     this.currentNodes = taskGraph.nodes;
     // Wire the executor's node update callback to fire our event
     this.executor.setNodeUpdateCallback((node) => {
-      this.nodeUpdateEmitter.fire(node);
+      this.nodeUpdateEmitter.fire({ runId: opts.runId, node });
     });
     opts.onProgress?.("executing", `Executing ${taskGraph.nodes.length} task graph nodes…`);
 
@@ -1227,24 +1293,16 @@ Before responding, reason through why the previous approach failed and identify 
     );
     if (added) {
       this.audit.log("agent", `Scaffold: added ${targetDir} to workspace`);
-      // Reveal the new folder in the Explorer so the user sees it
+      // Reveal the new folder in the Explorer so the user sees it.
+      // NOTE: We intentionally do NOT open any generated file in the editor
+      // here. Opening a file steals focus from whatever view the user is
+      // currently on (e.g. the Flow Graph), which gives the false
+      // impression that the job is done. The Explorer reveal is enough to
+      // surface the new project without disrupting the user's context.
       try {
         await vscode.commands.executeCommand("revealInExplorer", folderUri);
       } catch {
         // revealInExplorer may fail if the Explorer view isn't ready yet
-      }
-      // Try to open a key file so the user immediately sees the generated
-      // project content in the editor
-      const filesToTry = ["package.json", "README.md", "index.html", "main.py", "main.ts", "src/index.ts"];
-      for (const fname of filesToTry) {
-        const fileUri = vscode.Uri.joinPath(folderUri, fname);
-        try {
-          await vscode.workspace.fs.stat(fileUri);
-          await vscode.commands.executeCommand("vscode.open", fileUri);
-          break;
-        } catch {
-          // file doesn't exist — try the next one
-        }
       }
     } else {
       this.audit.log("agent", `Scaffold: failed to add ${targetDir} to workspace`);

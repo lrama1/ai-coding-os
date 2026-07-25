@@ -1,3 +1,4 @@
+import * as vscode from "vscode";
 import { AgentConfig, AgentId, AgentInstance, CatalogAgentId, DiffEntry, FileCreation, ModelConfig, TaskGraph } from "../shared/types";
 import { ToolRouter } from "./toolRouter";
 import { LlmClientFactory } from "../llm/llmClient";
@@ -5,6 +6,8 @@ import { ModelRouter } from "../llm/modelRouter";
 import { AuditLog } from "./auditLog";
 import { Guardrails } from "./guardrails";
 import { AgentMessageBus } from "./agentMessageBus";
+import { assembleContext } from "./contextAssembler";
+import { AGENT_TOOLS, createToolExecutor, TOOL_USE_RULES } from "./agentTools";
 
 /**
  * AgentRunContext — everything an agent needs to execute a single task.
@@ -80,12 +83,8 @@ export abstract class Agent {
 
   abstract run(ctx: AgentRunContext): Promise<AgentRunResult>;
 
-  /** Resolve the model config and call the LLM with a system+user prompt. */
-  protected async complete(
-    ctx: AgentRunContext,
-    systemPrompt: string,
-    userPrompt: string
-  ): Promise<string> {
+  /** Resolve the effective model and log which one was chosen. */
+  private async resolveModel(ctx: AgentRunContext): Promise<ModelConfig> {
     const { config: modelConfig, source } = await ctx.modelRouter.resolve(
       ctx.config.modelConfig,
       ctx.modelOverride,
@@ -99,6 +98,16 @@ export abstract class Agent {
     } else {
       ctx.audit.log("model", `Using ${modelConfig.provider}/${modelConfig.modelId} for ${this.id}`);
     }
+    return modelConfig;
+  }
+
+  /** Resolve the model config and call the LLM with a system+user prompt. */
+  protected async complete(
+    ctx: AgentRunContext,
+    systemPrompt: string,
+    userPrompt: string
+  ): Promise<string> {
+    const modelConfig = await this.resolveModel(ctx);
     const client = await ctx.llmFactory.getClient(modelConfig);
     ctx.onProgress?.("llm", `Calling ${modelConfig.provider}/${modelConfig.modelId}…`);
     // Prepend conversation history to the user prompt so the agent has
@@ -116,6 +125,92 @@ export abstract class Agent {
       const msg = e?.message ?? String(e);
       ctx.audit.log("model", `LLM call FAILED for ${this.id}: ${msg}`);
       throw new Error(`LLM call failed for agent "${this.id}": ${msg}`);
+    }
+  }
+
+  /**
+   * Call the LLM with workspace tools available.
+   *
+   * The model can read files, list directories, and search the index
+   * mid-generation instead of working only from the context it was handed.
+   * That is the difference between guessing at existing code and looking at
+   * it — and a SEARCH block built from a guess gets rejected.
+   *
+   * Falls back to a plain completion when the provider or host has no tool
+   * support, so behaviour degrades rather than breaking.
+   */
+  protected async completeWithTools(
+    ctx: AgentRunContext,
+    systemPrompt: string,
+    userPrompt: string
+  ): Promise<string> {
+    const cfg = vscode.workspace.getConfiguration("aiCodingOS.tools");
+    if (!cfg.get<boolean>("enabled", true)) {
+      return this.complete(ctx, systemPrompt, userPrompt);
+    }
+
+    const modelConfig = await this.resolveModel(ctx);
+    const client = await ctx.llmFactory.getClient(modelConfig);
+    if (!client.completeWithTools || client.supportsTools?.() === false) {
+      ctx.audit.log("model", `Tool loop unavailable for ${modelConfig.provider}; using single-shot completion`);
+      return this.complete(ctx, systemPrompt, userPrompt);
+    }
+
+    const maxTurns = Math.max(2, Math.min(cfg.get<number>("maxTurns", 25), 50));
+    const root = ctx.targetDir ?? this.workspaceRoot();
+    const execute = createToolExecutor(
+      {
+        readFile: (f) => ctx.tools.readFile(f),
+        listFiles: (d) => ctx.tools.listFiles(d),
+        searchSemantic: (q, k) => ctx.tools.searchSemantic(q, k),
+        searchSymbols: (n, l) => ctx.tools.searchSymbols(n, l),
+      },
+      root,
+      (name, detail) => ctx.onProgress?.("tool", `${name}: ${detail}`)
+    );
+
+    const fullUserPrompt = this.buildPromptWithHistory(ctx, userPrompt);
+    ctx.onProgress?.("llm", `Calling ${modelConfig.provider}/${modelConfig.modelId}…`);
+
+    try {
+      const result = await client.completeWithTools(
+        `${systemPrompt}\n\n${TOOL_USE_RULES}`,
+        fullUserPrompt,
+        {
+          tools: AGENT_TOOLS,
+          execute,
+          maxTurns,
+          onTurn: ({ turn, calls }) => {
+            if (calls.length > 0) {
+              ctx.audit.log(
+                "agent",
+                `${this.id} turn ${turn}: ${calls.map((c) => c.name).join(", ")}`
+              );
+            }
+          },
+        },
+        modelConfig
+      );
+
+      ctx.audit.log(
+        "model",
+        `LLM call succeeded for ${this.id} (${result.text.length} chars, ${result.turns} turn(s), ` +
+          `${result.toolCalls} tool call(s)${result.exhausted ? ", turn limit reached" : ""})`
+      );
+      if (result.exhausted) {
+        ctx.audit.log(
+          "guardrail",
+          `${this.id} hit the ${maxTurns}-turn tool limit; the answer may be incomplete`
+        );
+      }
+      return result.text;
+    } catch (e: any) {
+      const msg = e?.message ?? String(e);
+      // A provider rejecting the tool schema should not cost the user a whole
+      // run. Retry once without tools; if that also fails, the error is real.
+      ctx.audit.log("model", `Tool loop FAILED for ${this.id}: ${msg} — retrying without tools`);
+      ctx.onProgress?.("llm", "Tool calling unavailable for this model; retrying without tools…");
+      return this.complete(ctx, systemPrompt, userPrompt);
     }
   }
 
@@ -142,6 +237,52 @@ export abstract class Agent {
   }
 
   // ─── Peer-to-peer communication helpers ───
+
+  /**
+   * Gather relevant file context for this agent.
+   *
+   * Ranks files by semantic relevance to the prompt and fills a token budget
+   * with whole files. Replaces the old "first N files, truncated at 2 KB"
+   * approach, which selected files in directory order and cut most of them
+   * mid-function.
+   */
+  protected async gatherRelevantContext(
+    ctx: AgentRunContext,
+    opts?: { boost?: (filePath: string) => number }
+  ): Promise<string> {
+    const root = ctx.targetDir ?? this.workspaceRoot();
+    if (!root) return "(No workspace or target directory is available.)";
+
+    const budgetTokens = Math.max(
+      2000,
+      vscode.workspace.getConfiguration("aiCodingOS.context").get<number>("maxTokens", 48000)
+    );
+
+    const result = await assembleContext({
+      prompt: ctx.prompt,
+      root,
+      budgetTokens,
+      boost: opts?.boost,
+      source: {
+        listFiles: (r) => ctx.tools.listFiles(r),
+        readFile: (f) => ctx.tools.readFile(f),
+        searchSemantic: (q, k) => ctx.tools.searchSemantic(q, k),
+        searchSymbols: (n, l) => ctx.tools.searchSymbols(n, l),
+      },
+    });
+
+    ctx.audit.log(
+      "context",
+      `${this.id}: ${result.includedFiles.length} file(s) in full (~${result.estimatedTokens} tokens), ` +
+        `${result.omittedFiles.length} omitted`
+    );
+    return result.text;
+  }
+
+  /** First workspace folder path, if a workspace is open. */
+  protected workspaceRoot(): string | undefined {
+    return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  }
 
   /** Broadcast a message to all agents. */
   protected broadcast(ctx: AgentRunContext, kind: import("./agentMessageBus").AgentMessage["kind"], text: string, opts?: { nodeId?: string; filePath?: string; line?: number }): void {

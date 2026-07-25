@@ -6,6 +6,8 @@ import { AuditLog } from "../orchestration/auditLog";
 import { LlmClientFactory } from "../llm/llmClient";
 import { ModelRouter } from "../llm/modelRouter";
 import { Guardrails } from "../orchestration/guardrails";
+import { reconcileDiff } from "../orchestration/diffReconciler";
+import { parseEditBlocks, toDiffEntries, toFileCreations } from "../orchestration/editBlocks";
 import { DiffEntry, FileCreation } from "../shared/types";
 
 /**
@@ -32,6 +34,12 @@ interface CandidateFix {
   reasoning: string;
   testResult?: TestExecutionResult;
   passed: boolean;
+  /**
+   * Snapshot of each touched file taken at apply time. `undefined` means the
+   * file did not exist. Revert restores from this rather than from the
+   * LLM-supplied `before`, which may only be a partial hunk.
+   */
+  snapshot?: Map<string, string | undefined>;
 }
 
 export class SelfHealingLoop {
@@ -80,27 +88,28 @@ export class SelfHealingLoop {
         break;
       }
 
-      // Apply each candidate and run tests in parallel
-      onProgress?.("healing", `Round ${round + 1}: testing ${candidates.length} candidates in parallel…`);
-      const testedCandidates = await Promise.all(
-        candidates.map(async (candidate) => {
-          try {
-            // Apply the fix
-            await this.applyFix(candidate, cwd);
-            // Run tests
-            const testResult = await this.runner.runTests(cwd, {}, runCommand);
-            candidate.testResult = testResult;
-            candidate.passed = testResult.status === "passed";
-            // Revert the fix (we'll re-apply the winner after)
-            await this.revertFix(candidate, cwd);
-            return candidate;
-          } catch (e: any) {
-            this.audit.log("agent", `Self-healing: candidate ${candidate.id} failed: ${e?.message ?? e}`);
-            candidate.passed = false;
-            return candidate;
-          }
-        })
-      );
+      // Apply and test candidates one at a time. They must NOT run in
+      // parallel: every candidate writes into the same working directory, so
+      // concurrent apply/test/revert cycles overwrite each other and the test
+      // results become meaningless. Stop as soon as one passes.
+      onProgress?.("healing", `Round ${round + 1}: testing ${candidates.length} candidates…`);
+      const testedCandidates: CandidateFix[] = [];
+      for (const candidate of candidates) {
+        try {
+          await this.applyFix(candidate, cwd);
+          const testResult = await this.runner.runTests(cwd, {}, runCommand);
+          candidate.testResult = testResult;
+          candidate.passed = testResult.status === "passed";
+          // Revert so the next candidate starts from a clean tree.
+          await this.revertFix(candidate, cwd);
+        } catch (e: any) {
+          this.audit.log("agent", `Self-healing: candidate ${candidate.id} failed: ${e?.message ?? e}`);
+          candidate.passed = false;
+          await this.revertFix(candidate, cwd);
+        }
+        testedCandidates.push(candidate);
+        if (candidate.passed) break;
+      }
 
       // Find the first passing candidate
       const winner = testedCandidates.find((c) => c.passed);
@@ -157,26 +166,33 @@ ${fileContext}
 
 Generate ${CANDIDATES_PER_ROUND} DIFFERENT candidate fixes. Each candidate should take a different approach to fixing the failures.
 
-Output a JSON array of candidates:
-[
-  {
-    "id": "candidate-1",
-    "reasoning": "Brief explanation of the approach",
-    "diffs": [
-      { "filePath": "/absolute/path", "before": "exact current content", "after": "fixed content", "approved": false }
-    ],
-    "files": [
-      { "path": "relative/path", "content": "full file content", "overwrite": true }
-    ]
-  }
-]
+Separate candidates with a CANDIDATE: line and express every change as a
+SEARCH/REPLACE block. Never wrap code in JSON.
+
+CANDIDATE: candidate-1
+REASONING: brief explanation of this approach
+FILE: src/foo.ts
+<<<<<<< SEARCH
+const timeout = 100;
+=======
+const timeout = 5000;
+>>>>>>> REPLACE
+
+CANDIDATE: candidate-2
+REASONING: a different approach
+FILE: src/bar.ts
+<<<<<<< SEARCH
+=======
+export const retries = 3;
+>>>>>>> REPLACE
 
 Rules:
 - Each candidate must propose a DIFFERENT fix strategy.
-- The "before" field in diffs MUST match the current file content exactly.
-- The "after" field should contain the fixed code.
-- Use "files" for new files that need to be created.
-- Output ONLY the JSON array, no prose.`;
+- The SEARCH section MUST match the current file content verbatim, and must
+  appear exactly once in that file. Keep it as small as possible.
+- Leave SEARCH empty to create a new file.
+- Write the markers exactly: "<<<<<<< SEARCH", "=======", ">>>>>>> REPLACE".
+- Do NOT escape anything. Write code exactly as it should appear on disk.`;
 
     try {
       const text = await client.complete(prompt, modelConfig);
@@ -187,8 +203,11 @@ Rules:
     }
   }
 
-  /** Parse the LLM's JSON output into CandidateFix[]. */
+  /** Parse the LLM output into CandidateFix[]. Prefers edit blocks, falls back to JSON. */
   private parseCandidates(text: string): CandidateFix[] {
+    const fromBlocks = this.parseCandidateSections(text);
+    if (fromBlocks.length > 0) return fromBlocks;
+
     const json = this.extractJson(text);
     if (!json) return [];
     try {
@@ -206,6 +225,44 @@ Rules:
     } catch {
       return [];
     }
+  }
+
+  /**
+   * Split the response on CANDIDATE: markers and parse each section's
+   * SEARCH/REPLACE blocks.
+   */
+  private parseCandidateSections(text: string): CandidateFix[] {
+    const sections: Array<{ id: string; reasoning: string; lines: string[] }> = [];
+    let current: { id: string; reasoning: string; lines: string[] } | undefined;
+
+    for (const line of text.split(/\r?\n/)) {
+      const header = line.match(/^\s*CANDIDATE\s*:\s*(.+?)\s*$/i);
+      if (header) {
+        current = { id: header[1].trim(), reasoning: "", lines: [] };
+        sections.push(current);
+        continue;
+      }
+      if (!current) continue;
+      const reasoning = line.match(/^\s*REASONING\s*:\s*(.*)$/i);
+      if (reasoning) {
+        current.reasoning = reasoning[1].trim();
+        continue;
+      }
+      current.lines.push(line);
+    }
+
+    return sections
+      .map((s) => {
+        const blocks = parseEditBlocks(s.lines.join("\n"));
+        return {
+          id: s.id,
+          diffs: toDiffEntries(blocks.filter((b) => b.search !== "")),
+          files: toFileCreations(blocks),
+          reasoning: s.reasoning,
+          passed: false,
+        };
+      })
+      .filter((c) => c.diffs.length > 0 || c.files.length > 0);
   }
 
   private extractJson(text: string): string | undefined {
@@ -286,13 +343,35 @@ Rules:
     return parts.join("\n\n") || "(No relevant files could be read)";
   }
 
-  /** Apply a candidate fix to disk. */
+  /** Apply a candidate fix to disk, snapshotting each file first so it can be reverted. */
   private async applyFix(candidate: CandidateFix, cwd: string): Promise<void> {
+    const snapshot = new Map<string, string | undefined>();
+    candidate.snapshot = snapshot;
+
+    const read = async (uri: vscode.Uri): Promise<string | undefined> => {
+      try {
+        return Buffer.from(await vscode.workspace.fs.readFile(uri)).toString("utf8");
+      } catch {
+        return undefined;
+      }
+    };
+
     // Apply diffs
     for (const diff of candidate.diffs) {
       const resolved = path.isAbsolute(diff.filePath) ? diff.filePath : path.join(cwd, diff.filePath);
+      const uri = vscode.Uri.file(resolved);
       try {
-        await vscode.workspace.fs.writeFile(vscode.Uri.file(resolved), Buffer.from(diff.after, "utf8"));
+        const current = await read(uri);
+        if (!snapshot.has(resolved)) snapshot.set(resolved, current);
+        // Reconcile so a partial hunk splices in place instead of replacing
+        // the entire file with the hunk.
+        const reconciled = reconcileDiff(current, diff);
+        if ("error" in reconciled) {
+          this.audit.log("agent", `Self-healing: skipped diff to ${resolved}: ${reconciled.error}`);
+          continue;
+        }
+        await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(uri, ".."));
+        await vscode.workspace.fs.writeFile(uri, Buffer.from(reconciled.content, "utf8"));
       } catch (e: any) {
         this.audit.log("agent", `Self-healing: failed to apply diff to ${resolved}: ${e?.message ?? e}`);
       }
@@ -300,41 +379,34 @@ Rules:
     // Apply file creations
     for (const file of candidate.files) {
       const resolved = path.isAbsolute(file.path) ? file.path : path.join(cwd, file.path);
+      const uri = vscode.Uri.file(resolved);
       try {
-        await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(vscode.Uri.file(resolved), ".."));
-        await vscode.workspace.fs.writeFile(vscode.Uri.file(resolved), Buffer.from(file.content, "utf8"));
+        if (!snapshot.has(resolved)) snapshot.set(resolved, await read(uri));
+        await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(uri, ".."));
+        await vscode.workspace.fs.writeFile(uri, Buffer.from(file.content, "utf8"));
       } catch (e: any) {
         this.audit.log("agent", `Self-healing: failed to write ${resolved}: ${e?.message ?? e}`);
       }
     }
   }
 
-  /** Revert a candidate fix (restore original content). */
-  private async revertFix(candidate: CandidateFix, cwd: string): Promise<void> {
-    // Revert diffs — restore "before" content
-    for (const diff of candidate.diffs) {
-      const resolved = path.isAbsolute(diff.filePath) ? diff.filePath : path.join(cwd, diff.filePath);
+  /** Revert a candidate fix by restoring the snapshot taken in applyFix. */
+  private async revertFix(candidate: CandidateFix, _cwd: string): Promise<void> {
+    const snapshot = candidate.snapshot;
+    if (!snapshot) return;
+    for (const [resolved, original] of snapshot) {
+      const uri = vscode.Uri.file(resolved);
       try {
-        if (diff.before) {
-          await vscode.workspace.fs.writeFile(vscode.Uri.file(resolved), Buffer.from(diff.before, "utf8"));
+        if (original === undefined) {
+          // File did not exist before the fix — remove it.
+          await vscode.workspace.fs.delete(uri);
         } else {
-          // File was new — delete it
-          await vscode.workspace.fs.delete(vscode.Uri.file(resolved));
+          await vscode.workspace.fs.writeFile(uri, Buffer.from(original, "utf8"));
         }
       } catch {
         // best effort
       }
     }
-    // Revert file creations — delete new files
-    for (const file of candidate.files) {
-      if (!file.overwrite) {
-        const resolved = path.isAbsolute(file.path) ? file.path : path.join(cwd, file.path);
-        try {
-          await vscode.workspace.fs.delete(vscode.Uri.file(resolved));
-        } catch {
-          // best effort
-        }
-      }
-    }
+    candidate.snapshot = undefined;
   }
 }

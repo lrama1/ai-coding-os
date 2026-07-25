@@ -27,7 +27,6 @@ export function MainView() {
   const [selectedProfile, setSelectedProfile] = React.useState<string>("");
   const [progress, setProgress] = React.useState<string>("");
   const [history, setHistory] = React.useState<HistoryEntry[]>([]);
-  const [logLines, setLogLines] = React.useState<string[]>([]);
   const currentRunId = React.useRef<string | undefined>();
 
   React.useEffect(() => {
@@ -38,9 +37,14 @@ export function MainView() {
     vscode?.postMessage({ type: "request-context-profiles" });
   }, [vscode]);
 
+  /**
+   * Forward a log line to the host, which appends it to the VS Code
+   * Output channel ("AI Coding OS"). Logs no longer accumulate in the
+   * webview — they live in the standard Output panel alongside
+   * Problems, Terminal, etc.
+   */
   function addLog(line: string) {
-    const ts = new Date().toLocaleTimeString();
-    setLogLines((prev) => [...prev, `[${ts}] ${line}`]);
+    vscode?.postMessage({ type: "log-line", line });
   }
 
   useHostMessages<HostMessage>((msg) => {
@@ -61,6 +65,7 @@ export function MainView() {
         addLog(`Loaded ${msg.profiles.length} context profiles`);
         break;
       case "prompt-progress":
+        if (msg.runId && msg.runId !== currentRunId.current) break;
         setProgress(`${msg.phase}: ${msg.message}`);
         addLog(`Progress: ${msg.phase} — ${msg.message}`);
         break;
@@ -68,13 +73,14 @@ export function MainView() {
         addLog(`[${msg.category}] ${msg.message}`);
         break;
       case "prompt-result": {
+        const resultRunId = msg.runId ?? currentRunId.current;
         setProgress("");
         addLog(`Result received (${msg.result.length} chars${msg.diffs ? `, ${msg.diffs.length} diffs` : ""}${msg.files ? `, ${msg.files.length} files` : ""})`);
-        if (currentRunId.current) {
+        if (resultRunId) {
           const { summary, nextSteps } = buildSummary(msg.result, msg.files, msg.diffs, msg.taskGraph);
           setHistory((prev) =>
             prev.map((h) =>
-              h.id === currentRunId.current
+              h.id === resultRunId
                 ? {
                     ...h,
                     status: "done" as const,
@@ -94,12 +100,13 @@ export function MainView() {
         break;
       }
       case "error": {
+        const errorRunId = msg.runId ?? currentRunId.current;
         setProgress("");
         addLog(`ERROR: ${msg.message}`);
-        if (currentRunId.current) {
+        if (errorRunId) {
           setHistory((prev) =>
             prev.map((h) =>
-              h.id === currentRunId.current
+              h.id === errorRunId
                 ? { ...h, status: "error" as const, error: msg.message }
                 : h
             )
@@ -116,7 +123,9 @@ export function MainView() {
 
   function run() {
     if (!prompt.trim()) return;
-    const runId = `run-${Date.now()}`;
+    const runId = typeof crypto.randomUUID === "function"
+      ? `run-${crypto.randomUUID()}`
+      : `run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     currentRunId.current = runId;
     setProgress("Dispatching…");
     addLog(`Running prompt with agent "${selectedAgent}": ${prompt.slice(0, 200)}${prompt.length > 200 ? "…" : ""}`);
@@ -140,24 +149,13 @@ export function MainView() {
       ]);
     const msg: WebviewMessage = {
       type: "run-prompt",
+      runId,
       prompt,
       agentId: selectedAgent,
       contextProfileId: selectedProfile || undefined,
       conversationHistory,
     };
     vscode?.postMessage(msg);
-  }
-
-  function copyLog() {
-    const text = logLines.join("\n");
-    navigator.clipboard.writeText(text).then(
-      () => addLog("Log copied to clipboard"),
-      () => addLog("Failed to copy log to clipboard")
-    );
-  }
-
-  function clearLog() {
-    setLogLines([]);
   }
 
   function clearHistory() {
@@ -190,7 +188,11 @@ export function MainView() {
           </div>
           <div className="history-list">
             {history.map((h) => (
-              <HistoryItem key={h.id} entry={h} />
+              <HistoryItem
+                key={h.id}
+                entry={h}
+                onOpenGraph={(runId) => vscode?.postMessage({ type: "open-flow-graph", runId })}
+              />
             ))}
           </div>
         </section>
@@ -242,23 +244,23 @@ export function MainView() {
 
       {progress && <div className="progress">{progress}</div>}
 
-      {/* Log panel */}
-      <details className="log-panel" open={logLines.length > 0}>
-        <summary>
-          <span>Log ({logLines.length})</span>
-          <span className="log-actions">
-            <button onClick={(e) => { e.preventDefault(); copyLog(); }} className="log-btn">Copy</button>
-            <button onClick={(e) => { e.preventDefault(); clearLog(); }} className="log-btn">Clear</button>
-          </span>
-        </summary>
-        <pre className="log-content">{logLines.join("\n")}</pre>
-      </details>
+      {/* Log lives in the VS Code Output panel now — show a button to
+          jump to it instead of an inline collapsible panel. */}
+      <section className="log-link">
+        <button
+          onClick={() => vscode?.postMessage({ type: "show-log" })}
+          className="log-btn"
+          title="Open the AI Coding OS log in the VS Code Output panel"
+        >
+          Show Log in Output
+        </button>
+      </section>
     </div>
   );
 }
 
 /** Render a single history entry (prompt + result + summary + next steps). */
-function HistoryItem({ entry }: { entry: HistoryEntry }) {
+function HistoryItem({ entry, onOpenGraph }: { entry: HistoryEntry; onOpenGraph: (runId: string) => void }) {
   const [expanded, setExpanded] = React.useState(false);
   const time = new Date(entry.timestamp).toLocaleTimeString();
   const agentName = entry.agentId.charAt(0).toUpperCase() + entry.agentId.slice(1);
@@ -268,6 +270,16 @@ function HistoryItem({ entry }: { entry: HistoryEntry }) {
       <div className="history-item-header" onClick={() => setExpanded(!expanded)}>
         <span className="history-item-prompt">{entry.prompt.slice(0, 120)}{entry.prompt.length > 120 ? "…" : ""}</span>
         <span className="history-item-meta">
+          <button
+            className="history-graph-link"
+            title="Open this conversation's Flow Graph"
+            onClick={(event) => {
+              event.stopPropagation();
+              onOpenGraph(entry.id);
+            }}
+          >
+            Flow Graph
+          </button>
           <span className="muted">{agentName}</span>
           <span className="muted">{time}</span>
           <span className={`badge badge-${entry.status === "running" ? "indexing" : entry.status === "error" ? "error" : "ready"}`}>

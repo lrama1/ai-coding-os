@@ -46,7 +46,10 @@ stacks include:
 Long-lived servers and browser UIs are not started automatically because they
 require app-specific ports, readiness checks, and cleanup. Configure runtime
 verification in Settings with `aiCodingOS.runtimeVerification.enabled` and
-`aiCodingOS.runtimeVerification.installDependencies`.
+`aiCodingOS.runtimeVerification.installDependencies`. Every approved command
+is terminated after `aiCodingOS.runtimeVerification.commandTimeoutMs` (two
+minutes by default), and JavaScript/TypeScript projects without a configured
+test runner are reported as skipped instead of entering self-healing.
 
 ## Build
 
@@ -93,7 +96,9 @@ The generated `.vsix` file is ignored by Git.
 1. Open a project folder and wait for indexing to finish.
 2. Use **Auto / Team Lead** for a feature, bug, or generated project request.
 3. Review worker status in the Flow Graph and concise guidance in the
-  Conversation panel.
+  Conversation panel. Every executed prompt opens a Flow Graph, including
+  direct questions and single-agent fixes. Use the **Flow Graph** link in a
+  conversation header to reopen that prompt's retained graph.
 4. Review the proposed files, then approve or reject them in the centered
   VS Code confirmation dialog.
 5. After approval, review post-approval runtime verification and any

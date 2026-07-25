@@ -30,7 +30,7 @@ export class NavigationAgent extends Agent {
 
     const peerMessages = this.formatPeerMessages(ctx);
     const userPrompt = `${peerMessages}${contextSummary}\n\n---\n\nQuestion:\n${ctx.prompt}`;
-    const text = await this.complete(ctx, NAVIGATION_SYSTEM, userPrompt);
+    const text = await this.completeWithTools(ctx, NAVIGATION_SYSTEM, userPrompt);
     // Broadcast findings so teammates benefit
     this.broadcast(ctx, "finding", `Navigation results for "${ctx.prompt.slice(0, 100)}": ${text.slice(0, 300)}`);
     ctx.audit.log("agent", "Navigation agent completed search");
