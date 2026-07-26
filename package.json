@@ -317,6 +317,13 @@
           "default": 120000,
           "description": "Timeout in milliseconds for a single LLM completion call."
         },
+        "aiCodingOS.defaults.maxContinuations": {
+          "type": "number",
+          "default": 3,
+          "minimum": 0,
+          "maximum": 10,
+          "description": "How many follow-up requests to spend recovering a response that hit the model's output token limit. Without this a long generation is silently cut short and the last file is lost. Set to 0 to disable. Not available for the Copilot provider, which does not report why a response ended."
+        },
         "aiCodingOS.indexing.autoIndexOnStartup": {
           "type": "boolean",
           "default": true,
@@ -344,6 +351,11 @@
           "maximum": 5,
           "description": "Additional alternative-solution attempts after a worker fails. Each retry asks the worker to analyze the failure and take a materially different approach."
         },
+        "aiCodingOS.agents.retryOnFormatFailure": {
+          "type": "boolean",
+          "default": true,
+          "description": "When a response contains no parseable edit blocks, retry once telling the model exactly what was wrong with the format. Cheaper and more accurate than the alternative-approach recovery, which wrongly assumes the approach was at fault."
+        },
         "aiCodingOS.runtimeVerification.enabled": {
           "type": "boolean",
           "default": true,
@@ -353,6 +365,11 @@
           "type": "boolean",
           "default": true,
           "description": "Install missing dependencies before local runtime verification. Every command still requires approval."
+        },
+        "aiCodingOS.runtimeVerification.repairBuildFailures": {
+          "type": "boolean",
+          "default": true,
+          "description": "When the build or type-check fails, feed the compiler errors back to the model and retry, up to aiCodingOS.agents.maxRecoveryAttempts times. Disable to fail immediately on the first build error."
         },
         "aiCodingOS.runtimeVerification.commandTimeoutMs": {
           "type": "number",
@@ -366,6 +383,37 @@
           "minimum": 2000,
           "description": "Approximate token budget for file contents sent to an agent. Files are ranked by relevance to the prompt and included in full until the budget is reached. Raise for large-context models, lower to reduce cost."
         },
+        "aiCodingOS.context.historyMaxTokens": {
+          "type": "number",
+          "default": 6000,
+          "minimum": 0,
+          "description": "Approximate token budget for conversation history replayed to an agent. Turns are included newest-first; anything that must be shortened keeps both its beginning and its end. Set to 0 to send no history."
+        },
+        "aiCodingOS.context.conventionsMaxTokens": {
+          "type": "number",
+          "default": 3000,
+          "minimum": 0,
+          "description": "Approximate token budget for the project's own instruction file (AGENTS.md, CLAUDE.md, .cursorrules, .github/copilot-instructions.md, CONVENTIONS.md or .windsurfrules), which is appended to every agent's system prompt so generated code follows the house style. Set to 0 to ignore these files."
+        },
+        "aiCodingOS.scaffold.perFileGeneration": {
+          "type": "boolean",
+          "default": true,
+          "description": "Scaffold a new project by first planning a file manifest, then generating each file in its own model call. Produces better and more complete files than emitting a whole project in one response, at the cost of more requests. Disable to generate everything in a single call."
+        },
+        "aiCodingOS.scaffold.maxFiles": {
+          "type": "number",
+          "default": 60,
+          "minimum": 1,
+          "maximum": 200,
+          "description": "Maximum number of files a scaffold manifest may contain. Each file costs one model call. When a plan exceeds this the tail of the manifest is dropped — which is usually the application code, since planners list configuration first — and a warning is logged."
+        },
+        "aiCodingOS.scaffold.concurrency": {
+          "type": "number",
+          "default": 3,
+          "minimum": 1,
+          "maximum": 8,
+          "description": "How many scaffold files to generate at once. Only files that do not import each other run in parallel. Lower this if your provider rate-limits."
+        },
         "aiCodingOS.tools.enabled": {
           "type": "boolean",
           "default": true,
@@ -377,6 +425,17 @@
           "minimum": 2,
           "maximum": 50,
           "description": "Maximum model round-trips in an agent's tool-calling loop. Tools are withheld on the final turn so the agent must answer."
+        },
+        "aiCodingOS.diagnostics.repairAfterApply": {
+          "type": "boolean",
+          "default": true,
+          "description": "After approved changes are written, check them for compiler and linter errors and ask an agent to propose fixes. The fixes go through the normal approval gate."
+        },
+        "aiCodingOS.diagnostics.waitMs": {
+          "type": "number",
+          "default": 8000,
+          "minimum": 1000,
+          "description": "How long to wait for language servers to finish analysing changed files before reading diagnostics. Raise on large projects where TypeScript is slow to catch up."
         }
       }
     }

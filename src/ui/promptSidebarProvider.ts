@@ -251,19 +251,7 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
         if (msg.approved) {
           const targetDir = this.deps.agentHost.getLastTargetDir();
           const results = await this.deps.guardrails.applyApproved(msg.diffs, targetDir);
-          const ok = results.filter((r) => r.ok).length;
-          const failed = results.filter((r) => !r.ok);
-          if (failed.length > 0) {
-            const errors = failed.map((f) => `${f.filePath}: ${f.error}`).join("; ");
-            this.post(target, {
-              type: "error",
-              message: `Applied ${ok} file(s), ${failed.length} failed: ${errors}`,
-            });
-          } else {
-            this.post(target, {
-              type: "info",
-              message: `✓ Applied ${ok} file(s) successfully.${targetDir ? ` Location: ${targetDir}` : ""}`,
-            });
+          if (this.reportApplyResults(target, results, targetDir)) {
             await this.resumeAfterApproval(target);
           }
         } else {
@@ -344,19 +332,7 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
         if (choice === "Approve & Apply") {
           const approved = pendingDiffs.map((d) => ({ ...d, approved: true }));
           const results = await this.deps.guardrails.applyApproved(approved, targetDir);
-          const ok = results.filter((r) => r.ok).length;
-          const failed = results.filter((r) => !r.ok);
-          if (failed.length > 0) {
-            const errors = failed.map((f) => `${f.filePath}: ${f.error}`).join("; ");
-            this.post(target, {
-              type: "error",
-              message: `Applied ${ok} file(s), ${failed.length} failed: ${errors}`,
-            });
-          } else {
-            this.post(target, {
-              type: "info",
-              message: `✓ Applied ${ok} file(s) successfully.${targetDir ? ` Location: ${targetDir}` : ""}`,
-            });
+          if (this.reportApplyResults(target, results, targetDir)) {
             await this.resumeAfterApproval(target);
           }
           // NOTE: We intentionally do NOT reveal changed files in the
@@ -429,13 +405,51 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
       pendingDiffs.map((diff) => ({ ...diff, approved: true })),
       targetDir
     );
-    const failed = results.filter((result) => !result.ok);
-    if (failed.length > 0) {
-      this.post(target, { type: "error", message: `Runtime remediation apply failed: ${failed.map((result) => `${result.filePath}: ${result.error}`).join("; ")}` });
-      return;
+    if (this.reportApplyResults(target, results, targetDir, "remediation")) {
+      await this.resumeAfterApproval(target);
     }
-    this.post(target, { type: "info", message: `✓ Applied ${results.length} remediation file(s); rerunning verification…` });
-    await this.resumeAfterApproval(target);
+  }
+
+  /**
+   * Report the outcome of an apply and say whether the run should carry on.
+   *
+   * A partial failure used to end the run: 66 files landed, 2 were rejected as
+   * ambiguous, and verification never ran — so nobody found out whether the
+   * two rejected edits mattered. Carrying on hands the problem to the build
+   * and test healing loops, which is exactly what they are for. Only a total
+   * failure is a dead end, because then nothing changed on disk.
+   */
+  private reportApplyResults(
+    target: vscode.WebviewView | vscode.WebviewPanel,
+    results: Array<{ filePath: string; ok: boolean; error?: string }>,
+    targetDir?: string,
+    label = ""
+  ): boolean {
+    const applied = results.filter((r) => r.ok).length;
+    const failed = results.filter((r) => !r.ok);
+    const what = label ? `${label} file(s)` : "file(s)";
+
+    if (failed.length === 0) {
+      this.post(target, {
+        type: "info",
+        message: `✓ Applied ${applied} ${what} successfully.${targetDir ? ` Location: ${targetDir}` : ""}`,
+      });
+      return true;
+    }
+
+    const detail = failed.map((f) => `${f.filePath}: ${f.error}`).join("; ");
+    if (applied === 0) {
+      this.post(target, { type: "error", message: `No ${what} could be applied: ${detail}` });
+      return false;
+    }
+
+    this.post(target, {
+      type: "error",
+      message:
+        `Applied ${applied} ${what}; ${failed.length} could not be applied and were skipped — ` +
+        `continuing to verification, which will report anything they broke. ${detail}`,
+    });
+    return true;
   }
 
   private post(target: vscode.WebviewView | vscode.WebviewPanel, msg: HostMessage): void {

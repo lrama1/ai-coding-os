@@ -1,13 +1,21 @@
 import * as vscode from "vscode";
 import * as path from "path";
 import { ExecutionRunner } from "./executionRunner";
-import { TestExecutionResult } from "./types";
+import { RuntimeCheckResult, TestExecutionResult } from "./types";
+import { diagnosticFiles, parseBuildDiagnostics } from "./buildDiagnostics";
+import { CodeDiagnostic, buildDiagnosticsReport, filterRepairable } from "./diagnosticsReport";
 import { AuditLog } from "../orchestration/auditLog";
 import { LlmClientFactory } from "../llm/llmClient";
 import { ModelRouter } from "../llm/modelRouter";
 import { Guardrails } from "../orchestration/guardrails";
 import { reconcileDiff } from "../orchestration/diffReconciler";
-import { parseEditBlocks, toDiffEntries, toFileCreations } from "../orchestration/editBlocks";
+import {
+  buildFormatCorrection,
+  diagnoseEditBlocks,
+  parseEditBlocks,
+  toDiffEntries,
+  toFileCreations,
+} from "../orchestration/editBlocks";
 import { DiffEntry, FileCreation } from "../shared/types";
 
 /**
@@ -26,6 +34,24 @@ import { DiffEntry, FileCreation } from "../shared/types";
  */
 
 const CANDIDATES_PER_ROUND = 3;
+
+/** Identity of a diagnostic, for comparing one build's errors with the next. */
+function diagnosticKeys(diagnostics: CodeDiagnostic[]): Set<string> {
+  return new Set(diagnostics.map((d) => `${d.filePath}:${d.line}:${d.column}:${d.message}`));
+}
+
+function sameSet(a: Set<string>, b: Set<string>): boolean {
+  return a.size === b.size && [...a].every((value) => b.has(value));
+}
+
+const BUILD_REPAIR_SYSTEM = `You are a build engineer fixing compiler errors in a freshly generated project.
+The code is nearly correct — it was written file by file, so the mistakes are
+almost always small disagreements between files: a name spelled differently on
+each side, a missing import, a dependency absent from the project manifest.
+Make the smallest change that makes the compiler correct, and prefer fixing the
+file that is wrong over weakening the code that is right.
+Work in whatever language the project is written in.
+Output only SEARCH/REPLACE blocks.`;
 
 interface CandidateFix {
   id: string;
@@ -94,9 +120,23 @@ export class SelfHealingLoop {
       // results become meaningless. Stop as soon as one passes.
       onProgress?.("healing", `Round ${round + 1}: testing ${candidates.length} candidates…`);
       const testedCandidates: CandidateFix[] = [];
+      let appliedAnything = false;
       for (const candidate of candidates) {
         try {
-          await this.applyFix(candidate, cwd);
+          const outcome = await this.applyFix(candidate, cwd);
+          if (outcome.applied === 0) {
+            // Every edit was rejected, so the working tree is unchanged and
+            // the suite would reproduce the same failures. Skip the run.
+            this.audit.log(
+              "agent",
+              `Self-healing: candidate ${candidate.id} applied no changes (${outcome.rejected} edit(s) rejected) — not running tests`
+            );
+            candidate.passed = false;
+            await this.revertFix(candidate, cwd);
+            testedCandidates.push(candidate);
+            continue;
+          }
+          appliedAnything = true;
           const testResult = await this.runner.runTests(cwd, {}, runCommand);
           candidate.testResult = testResult;
           candidate.passed = testResult.status === "passed";
@@ -109,6 +149,22 @@ export class SelfHealingLoop {
         }
         testedCandidates.push(candidate);
         if (candidate.passed) break;
+      }
+
+      // Nothing in this round could be applied to the files as they actually
+      // are. The model is working from a stale or invented picture of the
+      // project, and another round asks the same question with the same
+      // inputs — it will invent the same paths again.
+      if (!appliedAnything) {
+        onProgress?.(
+          "healing",
+          `Round ${round + 1}: no candidate could be applied to the current files — stopping`
+        );
+        this.audit.log(
+          "agent",
+          `Self-healing: round ${round + 1} produced ${candidates.length} candidate(s), none applicable — stopping`
+        );
+        break;
       }
 
       // Find the first passing candidate
@@ -137,6 +193,340 @@ export class SelfHealingLoop {
     return { result: currentResult, appliedFix, rounds: maxRounds };
   }
 
+  /**
+   * Repair a failing build.
+   *
+   * Compile errors were previously fatal: the verifier ran `npm run build`,
+   * got 26 type errors, and threw. That is the most fixable failure there is
+   * — the compiler names the file, the line, and the problem — and it was the
+   * one failure with no loop around it. Tests had self-healing; builds had
+   * nothing.
+   *
+   * Unlike the test loop this generates ONE fix per round rather than three
+   * candidates. Compile errors are deterministic, and each candidate would
+   * cost a full install-and-build cycle to evaluate.
+   */
+  async healBuild(
+    cwd: string,
+    initial: RuntimeCheckResult,
+    runCommand: (command: string, args: string[], cwd: string) => Promise<{ exitCode: number; stdout: string; stderr: string }>,
+    onProgress?: (phase: string, message: string) => void
+  ): Promise<{ result: RuntimeCheckResult; rounds: number; fixed: boolean }> {
+    const cfg = vscode.workspace.getConfiguration("aiCodingOS.agents");
+    const maxRounds = Math.max(0, cfg.get<number>("maxRecoveryAttempts", 3));
+
+    let current = initial;
+    let previousKeys: Set<string> | undefined;
+
+    for (let round = 0; round < maxRounds; round++) {
+      const output = `${current.stdout}\n${current.stderr}`;
+      // A generous cap: the count drives the "is this improving?" check, and a
+      // cap low enough to saturate makes every round look identical.
+      const parsed = parseBuildDiagnostics(output, { maxItems: 5000 });
+      // The failing check knows where it ran, so relative compiler paths
+      // resolve correctly even in a monorepo with several packages.
+      const failedCheck = [...current.checks].reverse().find((c) => c.status === "failed");
+      const buildRoot = failedCheck?.cwd ?? cwd;
+
+      const located = await this.locateDiagnostics(buildRoot, parsed);
+      const { repairable, missingDependencies } = filterRepairable(located);
+      if (repairable.length === 0 && missingDependencies.length === 0) {
+        onProgress?.("healing", "Build failed but no compiler diagnostics could be read — stopping");
+        this.audit.log("agent", "Build repair: no diagnostics parsed from build output");
+        break;
+      }
+
+      const keys = diagnosticKeys(repairable);
+      // Identical diagnostics twice running means the last round changed
+      // nothing that mattered.
+      if (previousKeys && sameSet(previousKeys, keys)) {
+        onProgress?.("healing", `Round ${round + 1}: the same ${keys.size} error(s) remain — stopping`);
+        break;
+      }
+      previousKeys = keys;
+
+      onProgress?.(
+        "healing",
+        `Round ${round + 1}/${maxRounds}: repairing ${repairable.length} compiler error(s)…`
+      );
+
+      const candidate = await this.generateBuildFix(buildRoot, repairable, missingDependencies, round + 1);
+      if (!candidate) {
+        onProgress?.("healing", `Round ${round + 1}: no fix proposed — stopping`);
+        break;
+      }
+
+      const outcome = await this.applyFix(candidate, buildRoot, { allowOverwrite: false });
+      if (outcome.applied === 0) {
+        // Nothing reached disk, so rebuilding would reproduce the same
+        // errors at the cost of a full install-and-compile cycle.
+        onProgress?.(
+          "healing",
+          `Round ${round + 1}: the proposed fix did not match the files on disk — stopping`
+        );
+        this.audit.log(
+          "agent",
+          `Build repair: round ${round + 1} applied nothing (${outcome.rejected} edit(s) rejected) — stopping`
+        );
+        break;
+      }
+
+      onProgress?.("healing", `Round ${round + 1}: re-running build…`);
+      const next = await this.runner.runRuntimeChecks(cwd, runCommand);
+
+      if (next.status !== "failed") {
+        this.audit.log("agent", `Build repair: build fixed after ${round + 1} round(s)`);
+        onProgress?.("healing", `Build fixed after ${round + 1} round(s) ✅`);
+        return { result: next, rounds: round + 1, fixed: true };
+      }
+
+      const nextErrors = filterRepairable(
+        parseBuildDiagnostics(`${next.stdout}\n${next.stderr}`, { maxItems: 5000 })
+      ).repairable;
+
+      // Error COUNT is not a progress signal in a multi-stage build. Fixing
+      // the client's two errors lets the build reach the server, which may
+      // then report eight of its own — the fix worked, the total went up.
+      // Only a round that resolves nothing AND adds problems is a regression.
+      const nextKeys = diagnosticKeys(nextErrors);
+      const resolved = [...keys].filter((k) => !nextKeys.has(k)).length;
+      if (resolved === 0 && nextKeys.size > keys.size) {
+        this.audit.log(
+          "agent",
+          `Build repair: round ${round + 1} fixed nothing and added ${nextKeys.size - keys.size} error(s); reverting`
+        );
+        onProgress?.("healing", `Round ${round + 1} made things worse — reverting`);
+        await this.revertFix(candidate, buildRoot);
+        break;
+      }
+      if (resolved > 0) {
+        this.audit.log(
+          "agent",
+          `Build repair: round ${round + 1} applied ${outcome.applied} edit(s); ` +
+            `${resolved} of ${keys.size} error(s) no longer reported, ${nextKeys.size} now reported`
+        );
+      } else {
+        this.audit.log(
+          "agent",
+          `Build repair: round ${round + 1} applied ${outcome.applied} edit(s) but resolved nothing; ` +
+            `${nextKeys.size} error(s) reported`
+        );
+      }
+
+      current = next;
+    }
+
+    return { result: current, rounds: maxRounds, fixed: false };
+  }
+
+  /** Ask for one minimal fix for the current compiler errors. */
+  private async generateBuildFix(
+    buildRoot: string,
+    repairable: CodeDiagnostic[],
+    missingDependencies: string[],
+    round: number
+  ): Promise<CandidateFix | undefined> {
+    const { config: modelConfig } = await this.modelRouter.resolveDefault();
+    const client = await this.llmFactory.getClient(modelConfig);
+
+    const report = buildDiagnosticsReport(repairable, { maxItems: 40, maxPerFile: 10 });
+    const sourceFiles = await this.readFilesForDiagnostics(buildRoot, repairable);
+    const manifests = await this.readPackageManifests(buildRoot);
+
+    const dependencyNote =
+      missingDependencies.length > 0
+        ? `\n\nThese modules are imported but not installed: ${missingDependencies.join(", ")}.\n` +
+          `The correct fix is to declare them in the project's dependency manifest — package.json,\n` +
+          `requirements.txt, pyproject.toml, go.mod or Cargo.toml, whichever this project uses.\n` +
+          `For TypeScript, a package that ships no types of its own also needs its @types package\n` +
+          `in devDependencies. Dependencies are reinstalled before the build is retried, so editing\n` +
+          `the manifest is enough. Do NOT rewrite the imports or swap in a different library.\n` +
+          `One exception: if a specifier is a path alias for code inside this repository rather than\n` +
+          `a published package, it belongs in the tsconfig "paths" mapping, not in the manifest.`
+        : "";
+
+    const prompt = `Round ${round}: the project fails to compile. Fix the errors below.
+
+${report.text}${dependencyNote}
+
+---
+
+Source files:
+
+${sourceFiles}
+
+${manifests}
+
+---
+
+Fix every error you can. Rules:
+- Change as little as possible. The code is nearly right; do not restructure it.
+- Fix the cause, not the symptom. Do not silence an error by weakening a type,
+  suppressing the check, or loosening the compiler configuration, unless there
+  is genuinely no alternative.
+- When two files disagree about a type or a name, decide which one is right and
+  correct the other. Do not weaken both until they compile.
+- Express every change as a SEARCH/REPLACE block. Never wrap code in JSON.
+
+FILE: src/foo.ts
+<<<<<<< SEARCH
+the exact existing lines
+=======
+the corrected lines
+>>>>>>> REPLACE
+
+- The SEARCH section must match the file verbatim and appear exactly once.
+  A single line such as "  }" or a bare "\`\`\`" fence almost never does —
+  include the surrounding lines until the whole block is unique.
+- Leave SEARCH empty to create a new file.
+- Write the markers exactly: "<<<<<<< SEARCH", "=======", ">>>>>>> REPLACE".
+- Output only blocks, with no commentary.`;
+
+    try {
+      const send = async (userPrompt: string): Promise<string> =>
+        client.completeWithSystem
+          ? await client.completeWithSystem(BUILD_REPAIR_SYSTEM, userPrompt, modelConfig)
+          : await client.complete(`${BUILD_REPAIR_SYSTEM}\n\n---\n\n${userPrompt}`, modelConfig);
+
+      let text = await send(prompt);
+      let blocks = parseEditBlocks(text);
+
+      // The agents get a format retry; this pass did not, so a reply wrapped
+      // in a code fence threw away the whole round.
+      if (blocks.length === 0 && text.trim() !== "") {
+        const problems = diagnoseEditBlocks(text);
+        this.audit.log(
+          "agent",
+          `Build repair: round ${round} answer was not in edit-block format (${problems.join("; ")}); retrying`
+        );
+        text = await send(`${prompt}\n\n---\n\n${buildFormatCorrection(problems)}`);
+        blocks = parseEditBlocks(text);
+      }
+
+      const diffs = toDiffEntries(blocks.filter((b) => b.search !== ""));
+      const newFiles = toFileCreations(blocks);
+      if (diffs.length === 0 && newFiles.length === 0) {
+        this.audit.log("agent", `Build repair: round ${round} produced no parseable edits`);
+        return undefined;
+      }
+      this.audit.log(
+        "agent",
+        `Build repair: round ${round} proposed ${diffs.length} edit(s) and ${newFiles.length} new file(s)`
+      );
+      return { id: `build-fix-${round}`, diffs, files: newFiles, reasoning: "compiler error repair", passed: false };
+    } catch (e: any) {
+      this.audit.log("agent", `Build repair: LLM call failed: ${e?.message ?? e}`);
+      return undefined;
+    }
+  }
+
+  /**
+   * Rewrite compiler-reported paths so they resolve from the build root.
+   *
+   * A workspace build runs `tsc` inside the failing package, so the compiler
+   * prints "src/App.tsx" while the file is actually at "client/src/App.tsx".
+   * Left alone, the repair pass can read none of the files it is meant to fix
+   * — and worse, any edit it proposes lands at the wrong path. Probing the
+   * immediate subdirectories recovers the real location.
+   */
+  private async locateDiagnostics(
+    buildRoot: string,
+    diagnostics: CodeDiagnostic[]
+  ): Promise<CodeDiagnostic[]> {
+    if (diagnostics.length === 0) return diagnostics;
+
+    const candidateDirs: string[] = [buildRoot];
+    try {
+      for (const [name, kind] of await vscode.workspace.fs.readDirectory(vscode.Uri.file(buildRoot))) {
+        if (kind !== vscode.FileType.Directory) continue;
+        if (["node_modules", ".git", "dist", "build", "out", "target", ".venv", "venv"].includes(name)) continue;
+        candidateDirs.push(path.join(buildRoot, name));
+      }
+    } catch {
+      // Unreadable root; fall back to the root itself.
+    }
+
+    const exists = async (p: string): Promise<boolean> => {
+      try {
+        await vscode.workspace.fs.stat(vscode.Uri.file(p));
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    const resolved = new Map<string, string>();
+    for (const rel of diagnosticFiles(diagnostics)) {
+      if (resolved.has(rel)) continue;
+      if (path.isAbsolute(rel)) {
+        resolved.set(rel, rel);
+        continue;
+      }
+      for (const dir of candidateDirs) {
+        const full = path.join(dir, rel);
+        if (await exists(full)) {
+          resolved.set(rel, path.relative(buildRoot, full).split(path.sep).join("/"));
+          break;
+        }
+      }
+      if (!resolved.has(rel)) {
+        this.audit.log("agent", `Build repair: could not locate ${rel} under ${buildRoot}`);
+      }
+    }
+
+    return diagnostics.map((d) => {
+      const mapped = resolved.get(d.filePath);
+      return mapped && mapped !== d.filePath ? { ...d, filePath: mapped } : d;
+    });
+  }
+
+  /** Read the files the compiler complained about, resolved against the build root. */
+  private async readFilesForDiagnostics(buildRoot: string, diagnostics: CodeDiagnostic[]): Promise<string> {
+    const parts: string[] = [];
+    for (const rel of diagnosticFiles(diagnostics).slice(0, 12)) {
+      const resolved = path.isAbsolute(rel) ? rel : path.join(buildRoot, rel);
+      try {
+        const bytes = await vscode.workspace.fs.readFile(vscode.Uri.file(resolved));
+        // Whole file, not a slice: a partial file produces SEARCH text that
+        // does not match, and the edit is rejected.
+        parts.push(`### ${rel}\n\`\`\`\n${Buffer.from(bytes).toString("utf8")}\n\`\`\``);
+      } catch {
+        this.audit.log("agent", `Build repair: could not read ${resolved}`);
+      }
+    }
+    return parts.join("\n\n") || "(No source files could be read)";
+  }
+
+  /** Include the dependency manifest so a missing package can actually be added. */
+  private async readPackageManifests(buildRoot: string): Promise<string> {
+    const parts: string[] = [];
+    const seen = new Set<string>();
+    // Whichever manifests this stack uses; the parent is checked too so a
+    // monorepo's workspace root is visible alongside the failing package.
+    const names = [
+      "package.json",
+      "requirements.txt",
+      "pyproject.toml",
+      "go.mod",
+      "Cargo.toml",
+      "tsconfig.json",
+    ];
+    for (const dir of [buildRoot, path.dirname(buildRoot)]) {
+      for (const name of names) {
+        const file = path.join(dir, name);
+        if (seen.has(file)) continue;
+        seen.add(file);
+        try {
+          const bytes = await vscode.workspace.fs.readFile(vscode.Uri.file(file));
+          parts.push(`### ${file}\n\`\`\`\n${Buffer.from(bytes).toString("utf8")}\n\`\`\``);
+        } catch {
+          // Not present at this level; most will not be.
+        }
+      }
+    }
+    return parts.length > 0 ? `\nProject manifests:\n\n${parts.join("\n\n")}` : "";
+  }
+
   /** Generate multiple candidate fixes via the LLM. */
   private async generateCandidates(
     cwd: string,
@@ -151,10 +541,21 @@ export class SelfHealingLoop {
 
     // Read the failing test files and source files
     const fileContext = await this.readRelevantFiles(cwd, failure);
+    // Stack traces name only a handful of files, so without a listing the
+    // model falls back on convention and edits files that were never
+    // generated (server/src/routes/*.ts against a hexagonal layout). Every
+    // such edit is rejected on apply and the round is wasted.
+    const projectFiles = await this.listProjectFiles(cwd);
 
     const prompt = `The following tests failed in round ${round} of the self-healing loop.
 
 ${failureContext}
+
+---
+
+Files that exist in the project:
+
+${projectFiles}
 
 ---
 
@@ -188,8 +589,12 @@ export const retries = 3;
 
 Rules:
 - Each candidate must propose a DIFFERENT fix strategy.
+- Only edit files listed under "Files that exist in the project". Do not
+  guess at a conventional layout — this project may not use one.
 - The SEARCH section MUST match the current file content verbatim, and must
-  appear exactly once in that file. Keep it as small as possible.
+  appear exactly once in that file. Include as many surrounding lines as it
+  takes to make it unique — a single line such as "  }" or a bare "\`\`\`"
+  fence will match several places and the edit will be rejected.
 - Leave SEARCH empty to create a new file.
 - Write the markers exactly: "<<<<<<< SEARCH", "=======", ">>>>>>> REPLACE".
 - Do NOT escape anything. Write code exactly as it should appear on disk.`;
@@ -312,6 +717,48 @@ Rules:
     return lines.join("\n");
   }
 
+  /**
+   * List the source files that actually exist under the project.
+   *
+   * Cheap, and it is the difference between a repair that lands and one that
+   * targets an imagined path.
+   */
+  private async listProjectFiles(cwd: string, limit = 400): Promise<string> {
+    const skip = new Set([
+      "node_modules", ".git", "dist", "build", "out", "coverage",
+      "__pycache__", ".venv", "venv", "target", ".next", ".cache",
+    ]);
+    const found: string[] = [];
+
+    const walk = async (dir: string, depth: number): Promise<void> => {
+      if (found.length >= limit || depth > 8) return;
+      let entries: [string, vscode.FileType][];
+      try {
+        entries = await vscode.workspace.fs.readDirectory(vscode.Uri.file(dir));
+      } catch {
+        return;
+      }
+      for (const [name, type] of entries) {
+        if (found.length >= limit) return;
+        if (name.startsWith(".") && name !== ".env.example") continue;
+        if (skip.has(name)) continue;
+        const full = path.join(dir, name);
+        if (type === vscode.FileType.Directory) {
+          await walk(full, depth + 1);
+        } else if (type === vscode.FileType.File) {
+          found.push(path.relative(cwd, full).split(path.sep).join("/"));
+        }
+      }
+    };
+
+    await walk(cwd, 0);
+    if (found.length === 0) return "(Could not list the project files.)";
+    const shown = found.sort();
+    return shown.length >= limit
+      ? `${shown.join("\n")}\n… (listing truncated at ${limit} files)`
+      : shown.join("\n");
+  }
+
   /** Read files relevant to the test failures. */
   private async readRelevantFiles(_cwd: string, failure: TestExecutionResult): Promise<string> {
     const parts: string[] = [];
@@ -343,10 +790,24 @@ Rules:
     return parts.join("\n\n") || "(No relevant files could be read)";
   }
 
-  /** Apply a candidate fix to disk, snapshotting each file first so it can be reverted. */
-  private async applyFix(candidate: CandidateFix, cwd: string): Promise<void> {
+  /**
+   * Apply a candidate fix to disk, snapshotting each file first so it can be
+   * reverted.
+   *
+   * Returns what actually landed. A candidate whose every edit was rejected
+   * leaves the tree byte-identical, so testing it is guaranteed to reproduce
+   * the failure it was meant to fix — the caller needs to know that rather
+   * than spending a full test run finding out.
+   */
+  private async applyFix(
+    candidate: CandidateFix,
+    cwd: string,
+    opts: { allowOverwrite?: boolean } = {}
+  ): Promise<{ applied: number; rejected: number }> {
     const snapshot = new Map<string, string | undefined>();
     candidate.snapshot = snapshot;
+    let applied = 0;
+    let rejected = 0;
 
     const read = async (uri: vscode.Uri): Promise<string | undefined> => {
       try {
@@ -357,6 +818,9 @@ Rules:
     };
 
     // Apply diffs
+    // Where the previous block for each file finished, so repeated text in a
+    // file with several edits stays unambiguous.
+    const consumedUpTo = new Map<string, number>();
     for (const diff of candidate.diffs) {
       const resolved = path.isAbsolute(diff.filePath) ? diff.filePath : path.join(cwd, diff.filePath);
       const uri = vscode.Uri.file(resolved);
@@ -365,14 +829,21 @@ Rules:
         if (!snapshot.has(resolved)) snapshot.set(resolved, current);
         // Reconcile so a partial hunk splices in place instead of replacing
         // the entire file with the hunk.
-        const reconciled = reconcileDiff(current, diff);
+        const reconciled = reconcileDiff(current, diff, { searchFrom: consumedUpTo.get(resolved) });
         if ("error" in reconciled) {
+          rejected++;
           this.audit.log("agent", `Self-healing: skipped diff to ${resolved}: ${reconciled.error}`);
           continue;
         }
         await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(uri, ".."));
         await vscode.workspace.fs.writeFile(uri, Buffer.from(reconciled.content, "utf8"));
+        // A rewrite replaces the whole file, so any offset recorded by an
+        // earlier splice no longer refers to anything.
+        if (reconciled.matchEnd === undefined) consumedUpTo.delete(resolved);
+        else consumedUpTo.set(resolved, reconciled.matchEnd);
+        applied++;
       } catch (e: any) {
+        rejected++;
         this.audit.log("agent", `Self-healing: failed to apply diff to ${resolved}: ${e?.message ?? e}`);
       }
     }
@@ -381,13 +852,29 @@ Rules:
       const resolved = path.isAbsolute(file.path) ? file.path : path.join(cwd, file.path);
       const uri = vscode.Uri.file(resolved);
       try {
-        if (!snapshot.has(resolved)) snapshot.set(resolved, await read(uri));
+        const current = await read(uri);
+        // An empty SEARCH section means "create a new file". When the file
+        // already exists the model got it wrong, and writing anyway replaces
+        // the whole file with a partial one — that is how a package.json lost
+        // its scripts mid-repair and broke every later build.
+        if (current !== undefined && opts.allowOverwrite === false) {
+          rejected++;
+          this.audit.log(
+            "agent",
+            `Self-healing: refused to overwrite existing ${resolved} with a file-creation block`
+          );
+          continue;
+        }
+        if (!snapshot.has(resolved)) snapshot.set(resolved, current);
         await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(uri, ".."));
         await vscode.workspace.fs.writeFile(uri, Buffer.from(file.content, "utf8"));
+        applied++;
       } catch (e: any) {
+        rejected++;
         this.audit.log("agent", `Self-healing: failed to write ${resolved}: ${e?.message ?? e}`);
       }
     }
+    return { applied, rejected };
   }
 
   /** Revert a candidate fix by restoring the snapshot taken in applyFix. */

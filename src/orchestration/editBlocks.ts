@@ -143,3 +143,154 @@ export function toFileCreations(blocks: ParsedEditBlock[]): FileCreation[] {
     .filter((b) => b.search === "")
     .map((b) => ({ path: b.filePath, content: b.replace, overwrite: false }));
 }
+
+/**
+ * Explain why a response yielded no usable edit blocks.
+ *
+ * A retry is only worth the tokens if the model is told what it got wrong.
+ * The generic "try a different approach" recovery prompt actively misleads
+ * here — the approach was probably fine, the output format was not.
+ */
+export function diagnoseEditBlocks(text: string): string[] {
+  const lines = text.split(/\r?\n/);
+  let fileLines = 0;
+  let searchMarkers = 0;
+  let dividers = 0;
+  let replaceMarkers = 0;
+
+  for (const line of lines) {
+    if (FILE_RE.test(line)) fileLines++;
+    else if (SEARCH_RE.test(line)) searchMarkers++;
+    else if (DIVIDER_RE.test(line)) dividers++;
+    else if (REPLACE_RE.test(line)) replaceMarkers++;
+  }
+
+  const problems: string[] = [];
+
+  if (searchMarkers === 0) {
+    problems.push('no "<<<<<<< SEARCH" marker was present');
+    if (/^\s*[[{]/.test(text) || /"filePath"\s*:/.test(text)) {
+      problems.push("the answer was JSON; this format does not use JSON");
+    } else if (/```/.test(text)) {
+      problems.push("the answer used Markdown code fences instead of edit blocks");
+    }
+    return problems;
+  }
+
+  if (fileLines === 0) problems.push('no "FILE: <path>" line preceded the block');
+  if (dividers < searchMarkers) problems.push('a "=======" divider between SEARCH and REPLACE was missing');
+  if (replaceMarkers < searchMarkers) {
+    problems.push('a ">>>>>>> REPLACE" marker was missing, so the block never closed');
+  }
+  if (problems.length === 0) {
+    problems.push("the markers were present but no complete block could be read from them");
+  }
+  return problems;
+}
+
+/** Re-state the format, naming what went wrong the first time. */
+export function buildFormatCorrection(problems: string[]): string {
+  return [
+    "Your previous answer could not be applied because it was not in the required edit-block format:",
+    ...problems.map((p) => `- ${p}`),
+    "",
+    "The task itself was understood. Do not change your approach — send the same changes again,",
+    "using exactly this format and nothing else:",
+    "",
+    "FILE: path/to/file.ts",
+    "<<<<<<< SEARCH",
+    "the exact existing lines to replace",
+    "=======",
+    "the new lines",
+    ">>>>>>> REPLACE",
+    "",
+    "Rules:",
+    "- Repeat the FILE line before every block.",
+    "- Leave the SEARCH section empty to create a new file.",
+    "- Copy the SEARCH text character for character from the file; do not paraphrase or abbreviate it.",
+    "- Do not wrap the blocks in Markdown fences, and do not use JSON.",
+    "- Output only the blocks, with no commentary.",
+  ].join("\n");
+}
+
+/**
+ * Replace complete edit blocks with a one-line reference, keeping prose.
+ *
+ * Used when replaying an earlier assistant turn as conversation history.
+ * Replaying the blocks verbatim is not just wasteful — the SEARCH text was
+ * matched against the file as it existed then. Once the edit is applied that
+ * text is stale, and showing it to the model invites it to reuse text that
+ * no longer exists in the file, which reconcileDiff() then rejects.
+ */
+export function summarizeEditBlocks(text: string): string {
+  const lines = text.split(/\r?\n/);
+  const out: string[] = [];
+
+  let state: "idle" | "search" | "replace" = "idle";
+  let pendingPath: string | undefined;
+  let pendingPathLine = -1;
+  let currentPath: string | undefined;
+
+  const closeBlock = () => {
+    out.push(`[edit block omitted: ${currentPath ?? "unknown file"}]`);
+    state = "idle";
+    currentPath = undefined;
+    pendingPath = undefined;
+    pendingPathLine = -1;
+  };
+
+  for (const line of lines) {
+    if (state === "idle") {
+      const fileMatch = line.match(FILE_RE);
+      if (fileMatch) {
+        pendingPath = cleanPath(fileMatch[1]);
+        pendingPathLine = out.length;
+        out.push(line);
+        continue;
+      }
+      const searchMatch = line.match(SEARCH_RE);
+      if (searchMatch) {
+        const inline = searchMatch[1] ? cleanPath(searchMatch[1]) : "";
+        currentPath = inline || pendingPath;
+        // The FILE: line was already emitted; the summary replaces it.
+        if (!inline && pendingPathLine >= 0) {
+          out.splice(pendingPathLine, 1);
+          pendingPathLine = -1;
+        }
+        state = "search";
+        continue;
+      }
+      // Any other content means the remembered FILE: line was not a block
+      // header, so stop treating it as one.
+      if (line.trim() !== "") {
+        pendingPath = undefined;
+        pendingPathLine = -1;
+      }
+      out.push(line);
+      continue;
+    }
+
+    if (state === "search") {
+      if (DIVIDER_RE.test(line)) {
+        state = "replace";
+        continue;
+      }
+      if (REPLACE_RE.test(line)) {
+        closeBlock();
+        continue;
+      }
+      continue;
+    }
+
+    // state === "replace"
+    if (REPLACE_RE.test(line)) {
+      closeBlock();
+      continue;
+    }
+  }
+
+  // A block left open at EOF had its body dropped too; still note the file.
+  if (state !== "idle") closeBlock();
+
+  return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}

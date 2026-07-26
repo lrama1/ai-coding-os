@@ -44,7 +44,72 @@ describe("reconcileDiff", () => {
     const r = reconcileDiff(current, diff("const x = 1;", "const x = 2;"));
     assert.ok("error" in r);
     if (!("error" in r)) return;
-    assert.match(r.error, /more than once/);
+    assert.match(r.error, /appears 2 times/);
+    assert.match(r.error, /include more surrounding lines/);
+  });
+
+  it("ignores mid-line coincidences when a whole-line match is unique", () => {
+    // "  }" also occurs inside "  })" and "  };", but only one line IS "  }".
+    const current = ["fn(() => {", "  })", "if (a) {", "  }", "const o = {", "  };"].join("\n");
+    const r = reconcileDiff(current, diff("  }", "  } // done"));
+    assert.ok("content" in r);
+    if (!("content" in r)) return;
+    assert.equal(r.mode, "splice");
+    assert.ok(r.content.includes("  } // done"));
+    assert.ok(r.content.includes("  })"));
+    assert.ok(r.content.includes("  };"));
+  });
+
+  it("still rejects when several whole-line matches remain", () => {
+    const current = ["if (a) {", "  }", "if (b) {", "  }"].join("\n");
+    const r = reconcileDiff(current, diff("  }", "  } // done"));
+    assert.ok("error" in r);
+  });
+
+  it("reports where the next block should start searching", () => {
+    const current = "alpha\nbeta\ngamma\n";
+    const r = reconcileDiff(current, diff("beta", "BETA"));
+    assert.ok("content" in r);
+    if (!("content" in r)) return;
+    assert.equal(r.matchEnd, current.indexOf("beta") + "BETA".length);
+  });
+
+  it("uses the previous block's position to disambiguate repeated text", () => {
+    // A README with the same fenced command in two sections.
+    const current = [
+      "## Development",
+      "```bash",
+      "npm run dev",
+      "```",
+      "## Production",
+      "```bash",
+      "npm run dev",
+      "```",
+    ].join("\n");
+    const before = "```bash\nnpm run dev\n```";
+    const second = current.lastIndexOf(before);
+
+    const r = reconcileDiff(current, diff(before, "```bash\nnpm start\n```"), { searchFrom: second });
+    assert.ok("content" in r);
+    if (!("content" in r)) return;
+    assert.equal(r.mode, "splice");
+    // The Development section is untouched; only the second one changed.
+    assert.ok(r.content.startsWith("## Development\n```bash\nnpm run dev\n```"));
+    assert.ok(r.content.includes("npm start"));
+  });
+
+  it("ignores searchFrom when it would rule out the only match", () => {
+    const current = "alpha\nbeta\ngamma\n";
+    const r = reconcileDiff(current, diff("beta", "BETA"), { searchFrom: 999 });
+    assert.ok("content" in r);
+    if (!("content" in r)) return;
+    assert.equal(r.mode, "splice");
+  });
+
+  it("still rejects an ambiguous block when searchFrom cannot narrow it", () => {
+    const current = "const x = 1;\nconst x = 1;\nconst x = 1;\n";
+    const r = reconcileDiff(current, diff("const x = 1;", "const x = 2;"), { searchFrom: 0 });
+    assert.ok("error" in r);
   });
 
   it("rejects an edit to a file that does not exist", () => {

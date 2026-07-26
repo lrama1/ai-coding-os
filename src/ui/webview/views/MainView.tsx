@@ -70,7 +70,9 @@ export function MainView() {
         addLog(`Progress: ${msg.phase} — ${msg.message}`);
         break;
       case "audit-entry":
-        addLog(`[${msg.category}] ${msg.message}`);
+        // The host already appends every audit entry to the Output channel
+        // before broadcasting it here. Forwarding it back with addLog wrote
+        // each line to that same channel a second time.
         break;
       case "prompt-result": {
         const resultRunId = msg.runId ?? currentRunId.current;

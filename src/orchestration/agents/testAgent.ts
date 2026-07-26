@@ -17,8 +17,9 @@ export class TestAgent extends Agent {
     });
     const peerMessages = this.formatPeerMessages(ctx);
     const userPrompt = `${peerMessages}${fileContext}\n\n---\n\nTask:\n${ctx.prompt}`;
-    const text = await this.completeWithTools(ctx, TEST_SYSTEM, userPrompt);
-    const diffs = this.parseDiffs(text);
+    const { text, parsed: diffs } = await this.completeExpectingEdits(ctx, TEST_SYSTEM, userPrompt, (t) =>
+      this.parseDiffs(t)
+    );
     // Tell teammates about the tests we wrote
     if (diffs.length > 0) {
       this.broadcast(ctx, "info", `Test agent wrote ${diffs.length} test file(s): ${diffs.map((d) => d.filePath).join(", ")}`);

@@ -7,6 +7,9 @@ import { AuditLog } from "./auditLog";
 import { Guardrails } from "./guardrails";
 import { AgentMessageBus } from "./agentMessageBus";
 import { assembleContext } from "./contextAssembler";
+import { loadConventions } from "./conventions";
+import { buildFormatCorrection, diagnoseEditBlocks, summarizeEditBlocks } from "./editBlocks";
+import { buildHistoryBlock } from "./historyBudget";
 import { AGENT_TOOLS, createToolExecutor, TOOL_USE_RULES } from "./agentTools";
 
 /**
@@ -113,12 +116,13 @@ export abstract class Agent {
     // Prepend conversation history to the user prompt so the agent has
     // context from previous turns (e.g. "I'm still getting the same error")
     const fullUserPrompt = this.buildPromptWithHistory(ctx, userPrompt);
+    const fullSystemPrompt = await this.withProjectConventions(ctx, systemPrompt);
     try {
       // Use completeWithSystem when available so the system prompt is sent
       // as a separate system message (better instruction following)
       const result = client.completeWithSystem
-        ? await client.completeWithSystem(systemPrompt, fullUserPrompt, modelConfig)
-        : await client.complete(`${systemPrompt}\n\n---\n\n${fullUserPrompt}`, modelConfig);
+        ? await client.completeWithSystem(fullSystemPrompt, fullUserPrompt, modelConfig)
+        : await client.complete(`${fullSystemPrompt}\n\n---\n\n${fullUserPrompt}`, modelConfig);
       ctx.audit.log("model", `LLM call succeeded for ${this.id} (${result.length} chars)`);
       return result;
     } catch (e: any) {
@@ -170,11 +174,17 @@ export abstract class Agent {
     );
 
     const fullUserPrompt = this.buildPromptWithHistory(ctx, userPrompt);
+    // Conventions go last so their "the format required above" caveat covers
+    // the tool rules as well as the agent's own instructions.
+    const fullSystemPrompt = await this.withProjectConventions(
+      ctx,
+      `${systemPrompt}\n\n${TOOL_USE_RULES}`
+    );
     ctx.onProgress?.("llm", `Calling ${modelConfig.provider}/${modelConfig.modelId}…`);
 
     try {
       const result = await client.completeWithTools(
-        `${systemPrompt}\n\n${TOOL_USE_RULES}`,
+        fullSystemPrompt,
         fullUserPrompt,
         {
           tools: AGENT_TOOLS,
@@ -215,25 +225,142 @@ export abstract class Agent {
   }
 
   /**
+   * Call the LLM and parse edits out of the answer, retrying once with
+   * format feedback if nothing could be parsed.
+   *
+   * A response that parses to zero edits currently bubbles up as "worker
+   * proposed no file changes", which AgentHost treats as a failed *approach*
+   * and re-runs with "identify two viable alternatives". That is the wrong
+   * correction: the model usually understood the task perfectly and simply
+   * wrapped its answer in a code fence or dropped a marker. Telling it what
+   * it got wrong recovers the work for one cheap round-trip.
+   */
+  protected async completeExpectingEdits<T>(
+    ctx: AgentRunContext,
+    systemPrompt: string,
+    userPrompt: string,
+    parse: (text: string) => T[],
+    opts: { useTools?: boolean } = {}
+  ): Promise<{ text: string; parsed: T[] }> {
+    const run = (prompt: string) =>
+      opts.useTools === false
+        ? this.complete(ctx, systemPrompt, prompt)
+        : this.completeWithTools(ctx, systemPrompt, prompt);
+
+    const text = await run(userPrompt);
+    const parsed = parse(text);
+    if (parsed.length > 0) return { text, parsed };
+
+    const retryEnabled = vscode.workspace
+      .getConfiguration("aiCodingOS.agents")
+      .get<boolean>("retryOnFormatFailure", true);
+    // An empty answer is a different failure — there is no format to correct.
+    if (!retryEnabled || text.trim() === "") return { text, parsed };
+
+    const problems = diagnoseEditBlocks(text);
+    ctx.audit.log(
+      "agent",
+      `${this.id}: 0 edits parsed from ${text.length} chars (${problems.join("; ")}); retrying with format feedback`
+    );
+    ctx.onProgress?.("retrying", "Response was not in the expected edit format; asking again…");
+
+    const retryText = await run(`${userPrompt}\n\n---\n\n${buildFormatCorrection(problems)}`);
+    const retryParsed = parse(retryText);
+    if (retryParsed.length > 0) {
+      ctx.audit.log("agent", `${this.id}: format retry recovered ${retryParsed.length} edit(s)`);
+      return { text: retryText, parsed: retryParsed };
+    }
+
+    ctx.audit.log(
+      "agent",
+      `${this.id}: format retry still produced 0 edits (${diagnoseEditBlocks(retryText).join("; ")})`
+    );
+    // Keep the original answer — it is the more informative of the two when
+    // this surfaces to the user as a failure.
+    return { text, parsed };
+  }
+
+  /**
    * Build the user prompt with conversation history prepended.
-   * Only includes the last 6 turns to avoid exceeding context limits.
+   *
+   * History competes with file context for the same budget, so it gets its
+   * own explicit allowance rather than an arbitrary turn count.
    */
   private buildPromptWithHistory(ctx: AgentRunContext, userPrompt: string): string {
     const history = ctx.conversationHistory;
     if (!history || history.length === 0) return userPrompt;
-    // Take the last 6 turns (3 user + 3 assistant typically)
-    const recent = history.slice(-6);
-    const historyText = recent
-      .map((turn) => {
-        const role = turn.role === "user" ? "User" : (turn.agentId ?? "Assistant");
-        // Truncate long responses to keep the prompt manageable
-        const content = turn.content.length > 2000
-          ? turn.content.slice(0, 2000) + "…(truncated)"
-          : turn.content;
-        return `[${role}]: ${content}`;
-      })
-      .join("\n\n");
-    return `## Conversation history (previous turns)\n\n${historyText}\n\n---\n\n## Current request\n\n${userPrompt}`;
+
+    const maxTokens = Math.max(
+      0,
+      vscode.workspace.getConfiguration("aiCodingOS.context").get<number>("historyMaxTokens", 6000)
+    );
+    const built = buildHistoryBlock(history, {
+      maxTokens,
+      // Earlier edit blocks describe files as they were before the edit was
+      // applied. Replaying them invites the model to reuse stale SEARCH text.
+      condense: (turn) => (turn.role === "assistant" ? summarizeEditBlocks(turn.content) : turn.content),
+    });
+
+    if (!built.text) return userPrompt;
+    ctx.audit.log(
+      "agent",
+      `${this.id}: history ${built.includedTurns} turn(s) included, ${built.omittedTurns} omitted` +
+        (built.truncatedTurns > 0 ? `, ${built.truncatedTurns} shortened` : "")
+    );
+    return `${built.text}\n\n---\n\n## Current request\n\n${userPrompt}`;
+  }
+
+  /**
+   * Append the repository's own instruction file to the system prompt.
+   *
+   * A repo that ships AGENTS.md, CLAUDE.md or .cursorrules has already
+   * written down its house rules. Not reading them is why generated code can
+   * compile, pass review on its own terms, and still look nothing like the
+   * surrounding codebase — wrong test framework, wrong error handling, wrong
+   * folder. Cheap to read, and it applies to every agent.
+   */
+  private async withProjectConventions(ctx: AgentRunContext, systemPrompt: string): Promise<string> {
+    const root = ctx.targetDir ?? this.workspaceRoot();
+    if (!root) return systemPrompt;
+
+    const maxTokens = Math.max(
+      0,
+      vscode.workspace.getConfiguration("aiCodingOS.context").get<number>("conventionsMaxTokens", 3000)
+    );
+    if (maxTokens === 0) return systemPrompt;
+
+    try {
+      const loaded = await loadConventions(
+        root,
+        {
+          // Read directly rather than through ToolRouter: these are our own
+          // metadata files, not an agent-requested read, and probing six
+          // paths per call would bury the audit log in misses.
+          readFile: async (absPath) => {
+            try {
+              const bytes = await vscode.workspace.fs.readFile(vscode.Uri.file(absPath));
+              return Buffer.from(bytes).toString("utf8");
+            } catch {
+              return undefined;
+            }
+          },
+        },
+        { maxTokens }
+      );
+      if (!loaded.text) return systemPrompt;
+
+      ctx.audit.log(
+        "context",
+        `${this.id}: applying project conventions from ${loaded.files
+          .map((f) => f.path + (f.truncated ? " (shortened)" : ""))
+          .join(", ")}`
+      );
+      return `${systemPrompt}\n\n---\n\n${loaded.text}`;
+    } catch (e: any) {
+      // Never let a convention file stop a run.
+      ctx.audit.log("context", `${this.id}: could not read project conventions: ${e?.message ?? e}`);
+      return systemPrompt;
+    }
   }
 
   // ─── Peer-to-peer communication helpers ───

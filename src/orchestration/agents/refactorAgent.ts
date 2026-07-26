@@ -18,11 +18,12 @@ export class RefactorAgent extends Agent {
     // Inject peer messages so the agent knows what teammates have said
     const peerMessages = this.formatPeerMessages(ctx);
     const userPrompt = `${peerMessages}${fileContext}\n\n---\n\nTask:\n${ctx.prompt}\n\nProduce the SEARCH/REPLACE blocks.`;
-    const text = await this.completeWithTools(ctx, REFACTOR_SYSTEM, userPrompt);
+    const { text, parsed: diffs } = await this.completeExpectingEdits(ctx, REFACTOR_SYSTEM, userPrompt, (t) =>
+      this.parseDiffs(t)
+    );
     // Log raw LLM response for debugging (truncated)
     const preview = text.length > 500 ? text.slice(0, 500) + "…" : text;
     ctx.audit.log("agent", `Refactor raw LLM response (${text.length} chars): ${preview}`);
-    const diffs = this.parseDiffs(text);
     ctx.audit.log("agent", `Refactor parsed ${diffs.length} diffs from ${text.length} chars of text`);
     if (diffs.length === 0 && text.length > 100) {
       ctx.audit.log("agent", `Refactor: WARNING — produced ${text.length} chars but 0 diffs were parsed. Check if JSON is valid.`);

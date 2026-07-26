@@ -59,7 +59,8 @@ export class ExecutionRunner {
     opts?: { testFile?: string; testFilter?: string; timeoutMs?: number },
     runCommand?: (command: string, args: string[], cwd: string) => Promise<{ exitCode: number; stdout: string; stderr: string }>
   ): Promise<TestExecutionResult> {
-    const adapter = await this.detectAdapter(cwd);
+    const testRoot = this.resolveTestRoot(cwd);
+    const adapter = await this.detectAdapter(testRoot);
     if (!adapter) {
       return {
         status: "skipped",
@@ -79,7 +80,7 @@ export class ExecutionRunner {
     // not enough to justify running `npm test`. Generated workspace roots
     // often contain only `workspaces` metadata and no test runner. Treat
     // that as "no tests" rather than a failure that starts self-healing.
-    if (adapter.language === "typescript" && !this.hasRunnableTypeScriptTests(cwd)) {
+    if (adapter.language === "typescript" && !this.hasRunnableTypeScriptTests(testRoot)) {
       return {
         status: "skipped",
         passedTests: 0,
@@ -95,7 +96,7 @@ export class ExecutionRunner {
     }
 
     const testOpts: RunTestOptions = {
-      cwd,
+      cwd: testRoot,
       testFile: opts?.testFile,
       testFilter: opts?.testFilter,
       jsonOutput: true,
@@ -237,6 +238,57 @@ export class ExecutionRunner {
     );
   }
 
+  /**
+   * True when dependencies have to be installed before the build can succeed.
+   *
+   * Checking only for a missing node_modules means install runs once and never
+   * again. That is wrong the moment an agent adds a dependency: package.json
+   * gains "@mui/material", nothing installs it, and every following build
+   * fails with "Cannot find module" no matter how many times the code is
+   * repaired. Comparing timestamps catches the edit.
+   */
+  private needsInstall(cwd: string): boolean {
+    const manifest = path.join(cwd, "package.json");
+    if (!fs.existsSync(manifest)) return false;
+
+    // A workspace member's dependencies are usually hoisted to the repo root,
+    // so accept an installed tree at this level or above it.
+    let dir = cwd;
+    for (let depth = 0; depth < 4; depth++) {
+      const modules = path.join(dir, "node_modules");
+      if (fs.existsSync(modules)) {
+        try {
+          return fs.statSync(manifest).mtimeMs > fs.statSync(modules).mtimeMs;
+        } catch {
+          return true;
+        }
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    return true;
+  }
+
+  /**
+   * Where to run tests from.
+   *
+   * A monorepo root usually carries only `workspaces` metadata; the test
+   * script and runner live in a member package. Checking the root alone
+   * reports "no test runner configured" and silently discards everything the
+   * test agent wrote.
+   */
+  private resolveTestRoot(cwd: string): string {
+    if (this.hasRunnableTypeScriptTests(cwd)) return cwd;
+    for (const root of this.findProjectRoots(cwd)) {
+      if (root !== cwd && this.hasRunnableTypeScriptTests(root)) {
+        this.audit.log("agent", `ExecutionRunner: running tests from workspace member ${root}`);
+        return root;
+      }
+    }
+    return cwd;
+  }
+
   private hasRunnableTypeScriptTests(cwd: string): boolean {
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(cwd, "package.json"), "utf8"));
@@ -260,8 +312,8 @@ export class ExecutionRunner {
         const pkg = JSON.parse(fs.readFileSync(packagePath, "utf8"));
         const packageManager = fs.existsSync(path.join(cwd, "pnpm-lock.yaml")) ? "pnpm" : fs.existsSync(path.join(cwd, "yarn.lock")) ? "yarn" : "npm";
         const commands: Array<{ command: string; args: string[] }> = [];
-        if (installDependencies && !fs.existsSync(path.join(cwd, "node_modules"))) {
-          commands.push({ command: packageManager, args: packageManager === "npm" ? ["install"] : ["install"] });
+        if (installDependencies && this.needsInstall(cwd)) {
+          commands.push({ command: packageManager, args: ["install"] });
         }
         if (pkg.scripts?.build && this.isFiniteBuildScript(pkg.scripts.build)) {
           commands.push({ command: packageManager, args: ["run", "build"] });
@@ -284,7 +336,21 @@ export class ExecutionRunner {
       commands.push({ command: "python", args: ["-m", "compileall", "-q", "."] });
       return commands;
     }
-    // Go and Rust test commands already compile and execute test binaries.
+    if (language === "go") {
+      // `go build ./...` compiles every package without producing binaries in
+      // the source tree, and `go vet` catches the mistakes that compile but
+      // are still wrong. Relying on `go test` to do this only works once tests
+      // exist, which is never true for a freshly generated project.
+      return [
+        { command: "go", args: ["build", "./..."] },
+        { command: "go", args: ["vet", "./..."] },
+      ];
+    }
+    if (language === "rust") {
+      // `cargo check` type-checks the whole crate and is markedly faster than
+      // a full build because it skips code generation.
+      return [{ command: "cargo", args: ["check", "--all-targets"] }];
+    }
     return [];
   }
 

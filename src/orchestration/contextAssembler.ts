@@ -80,6 +80,47 @@ function identifierWeight(word: string): number {
   return w;
 }
 
+/** Upper bound on the text used as a retrieval query. */
+const MAX_QUERY_CHARS = 2000;
+
+/**
+ * Reduce an agent prompt to something worth searching with.
+ *
+ * A worker's prompt is not just its task. The orchestrator prepends every
+ * upstream agent's output — which for a code agent is tens of thousands of
+ * characters of SEARCH/REPLACE blocks — and the scaffold preamble carries the
+ * absolute path of the target folder. Fed to the index verbatim that returns
+ * essentially every chunk in the project, and `extractIdentifiers` starts
+ * looking up symbols named after path segments and prose ("Upstream",
+ * "Planned", "MyStuff"). Ranking then degenerates to listing order.
+ *
+ * Keep the task, drop the payload.
+ */
+export function buildRetrievalQuery(prompt: string): string {
+  let text = prompt;
+
+  // "Upstream results:\n<blocks>\n\n---\n\nTask:\n<task>" — keep the task.
+  if (/^\s*Upstream results:/i.test(text)) {
+    const parts = text.split(/\n\s*-{3,}\s*\n\s*Task:\s*\n/);
+    if (parts.length > 1) text = parts[parts.length - 1];
+  }
+
+  text = text
+    // Edit blocks are code, and code the agent is being told about rather
+    // than asked about. Either way it is not the query.
+    .replace(/<{5,}\s*SEARCH[\s\S]*?>{5,}\s*REPLACE/g, " ")
+    .replace(/^\s*FILE:.*$/gm, " ")
+    .replace(/```[\s\S]*?```/g, " ")
+    // Absolute filesystem paths contribute only their directory names.
+    .replace(/[A-Za-z]:[\\/][^\s"'`)]+/g, " ")
+    .replace(/(?:^|\s)\/(?:[\w.-]+\/){2,}[\w.-]*/g, " ")
+    .replace(/[ \t]+/g, " ")
+    .trim();
+
+  // If stripping removed everything, the original is still better than "".
+  return (text || prompt.trim()).slice(0, MAX_QUERY_CHARS);
+}
+
 /** Skip files that are never useful as prose context. */
 function isContextCandidate(filePath: string): boolean {
   const p = filePath.replace(/\\/g, "/").toLowerCase();
@@ -137,11 +178,15 @@ export async function assembleContext(opts: AssembleOptions): Promise<AssembledC
     };
   }
 
+  // The prompt carries upstream agent output and absolute paths; neither
+  // belongs in a search query.
+  const query = buildRetrievalQuery(prompt);
+
   // 1. Semantic relevance — the index is AST-chunked, so keep the best
   //    chunk score per file.
   const semanticScores = new Map<string, number>();
   try {
-    for (const hit of await source.searchSemantic(prompt, 40)) {
+    for (const hit of await source.searchSemantic(query, 40)) {
       const prev = semanticScores.get(hit.filePath);
       if (prev === undefined || hit.score > prev) semanticScores.set(hit.filePath, hit.score);
     }
@@ -152,7 +197,7 @@ export async function assembleContext(opts: AssembleOptions): Promise<AssembledC
   // 2. Symbols named in the prompt.
   const symbolHits = new Set<string>();
   try {
-    for (const ident of extractIdentifiers(prompt).slice(0, 6)) {
+    for (const ident of extractIdentifiers(query).slice(0, 6)) {
       for (const sym of await source.searchSymbols(ident, 5)) symbolHits.add(sym.filePath);
     }
   } catch {

@@ -1,5 +1,12 @@
 import { strict as assert } from "assert";
-import { parseEditBlocks, toDiffEntries, toFileCreations } from "../src/orchestration/editBlocks";
+import {
+  buildFormatCorrection,
+  diagnoseEditBlocks,
+  parseEditBlocks,
+  summarizeEditBlocks,
+  toDiffEntries,
+  toFileCreations,
+} from "../src/orchestration/editBlocks";
 
 describe("parseEditBlocks", () => {
   it("parses an edit block into a search/replace pair", () => {
@@ -159,5 +166,164 @@ describe("parseEditBlocks", () => {
       ].join("\n")
     );
     assert.deepEqual(toFileCreations(blocks), [{ path: "b.ts", content: "B", overwrite: false }]);
+  });
+});
+
+describe("diagnoseEditBlocks", () => {
+  it("reports a missing SEARCH marker for a prose answer", () => {
+    const problems = diagnoseEditBlocks("I would change the timeout to 30 seconds.");
+    assert.ok(problems.some((p) => p.includes("<<<<<<< SEARCH")));
+  });
+
+  it("identifies a JSON answer", () => {
+    const problems = diagnoseEditBlocks('[{"filePath": "a.ts", "before": "", "after": "x"}]');
+    assert.ok(problems.some((p) => p.includes("JSON")));
+  });
+
+  it("identifies a code-fence answer", () => {
+    const problems = diagnoseEditBlocks("Here you go:\n\n```ts\nconst x = 1;\n```\n");
+    assert.ok(problems.some((p) => p.includes("code fences")));
+  });
+
+  it("does not blame code fences when the answer was JSON", () => {
+    const problems = diagnoseEditBlocks('```json\n[{"filePath": "a.ts"}]\n```');
+    assert.ok(problems.some((p) => p.includes("JSON")));
+    assert.ok(!problems.some((p) => p.includes("code fences")));
+  });
+
+  it("reports a missing FILE line", () => {
+    const text = ["<<<<<<< SEARCH", "a", "=======", "A", ">>>>>>> REPLACE"].join("\n");
+    const problems = diagnoseEditBlocks(text);
+    assert.ok(problems.some((p) => p.includes("FILE:")));
+  });
+
+  it("reports a missing divider", () => {
+    const text = ["FILE: a.ts", "<<<<<<< SEARCH", "a", ">>>>>>> REPLACE"].join("\n");
+    const problems = diagnoseEditBlocks(text);
+    assert.ok(problems.some((p) => p.includes("=======")));
+  });
+
+  it("reports an unclosed block, which is what truncation looks like", () => {
+    const text = ["FILE: a.ts", "<<<<<<< SEARCH", "a", "=======", "A"].join("\n");
+    const problems = diagnoseEditBlocks(text);
+    assert.ok(problems.some((p) => p.includes(">>>>>>> REPLACE")));
+  });
+
+  it("always gives the model something actionable", () => {
+    for (const text of ["", "?", "FILE: a.ts", "<<<<<<< SEARCH\n=======\n>>>>>>> REPLACE"]) {
+      assert.ok(diagnoseEditBlocks(text).length > 0, `no diagnosis for ${JSON.stringify(text)}`);
+    }
+  });
+});
+
+describe("buildFormatCorrection", () => {
+  it("lists every problem and restates the format", () => {
+    const correction = buildFormatCorrection(["no FILE line", "no divider"]);
+    assert.ok(correction.includes("- no FILE line"));
+    assert.ok(correction.includes("- no divider"));
+    assert.ok(correction.includes("<<<<<<< SEARCH"));
+    assert.ok(correction.includes("======="));
+    assert.ok(correction.includes(">>>>>>> REPLACE"));
+  });
+
+  it("tells the model to keep its approach, since only the format was wrong", () => {
+    const correction = buildFormatCorrection(["no divider"]);
+    assert.ok(correction.includes("Do not change your approach"));
+  });
+
+  it("produces output that the parser can read back", () => {
+    // The example embedded in the correction must itself be a valid block,
+    // otherwise it teaches the model the wrong shape.
+    const example = buildFormatCorrection([]).split("Rules:")[0];
+    const blocks = parseEditBlocks(example);
+    assert.equal(blocks.length, 1);
+    assert.equal(blocks[0].filePath, "path/to/file.ts");
+  });
+});
+
+describe("summarizeEditBlocks", () => {
+  it("replaces a block with a one-line reference", () => {
+    const text = [
+      "I updated the constant:",
+      "",
+      "FILE: src/foo.ts",
+      "<<<<<<< SEARCH",
+      "const x = 1;",
+      "=======",
+      "const x = 2;",
+      ">>>>>>> REPLACE",
+    ].join("\n");
+    const out = summarizeEditBlocks(text);
+    assert.ok(out.includes("I updated the constant:"));
+    assert.ok(out.includes("[edit block omitted: src/foo.ts]"));
+    assert.ok(!out.includes("const x = 1;"));
+    assert.ok(!out.includes("const x = 2;"));
+  });
+
+  it("removes the FILE line along with the block it introduced", () => {
+    const text = ["FILE: a.ts", "<<<<<<< SEARCH", "a", "=======", "A", ">>>>>>> REPLACE"].join("\n");
+    const out = summarizeEditBlocks(text);
+    assert.equal(out, "[edit block omitted: a.ts]");
+  });
+
+  it("summarizes every block in a multi-file answer", () => {
+    const text = [
+      "FILE: a.ts",
+      "<<<<<<< SEARCH",
+      "a",
+      "=======",
+      "A",
+      ">>>>>>> REPLACE",
+      "FILE: b.ts",
+      "<<<<<<< SEARCH",
+      "b",
+      "=======",
+      "B",
+      ">>>>>>> REPLACE",
+    ].join("\n");
+    const out = summarizeEditBlocks(text);
+    assert.ok(out.includes("[edit block omitted: a.ts]"));
+    assert.ok(out.includes("[edit block omitted: b.ts]"));
+  });
+
+  it("keeps prose that surrounds the blocks", () => {
+    const text = [
+      "Before text.",
+      "FILE: a.ts",
+      "<<<<<<< SEARCH",
+      "a",
+      "=======",
+      "A",
+      ">>>>>>> REPLACE",
+      "After text.",
+    ].join("\n");
+    const out = summarizeEditBlocks(text);
+    assert.ok(out.includes("Before text."));
+    assert.ok(out.includes("After text."));
+  });
+
+  it("leaves an answer with no blocks untouched apart from trimming", () => {
+    assert.equal(summarizeEditBlocks("Just an explanation."), "Just an explanation.");
+  });
+
+  it("does not swallow a FILE line that introduces no block", () => {
+    const out = summarizeEditBlocks("FILE: notes.md\nSome commentary.");
+    assert.ok(out.includes("FILE: notes.md"));
+    assert.ok(out.includes("Some commentary."));
+  });
+
+  it("drops the body of a block that was cut off mid-stream", () => {
+    const text = ["FILE: a.ts", "<<<<<<< SEARCH", "secret", "=======", "replacement"].join("\n");
+    const out = summarizeEditBlocks(text);
+    assert.ok(!out.includes("secret"));
+    assert.ok(!out.includes("replacement"));
+    assert.ok(out.includes("[edit block omitted: a.ts]"));
+  });
+
+  it("strips the file content from a creation block", () => {
+    const text = ["FILE: new.ts", "<<<<<<< SEARCH", "=======", "export const a = 1;", ">>>>>>> REPLACE"].join("\n");
+    const out = summarizeEditBlocks(text);
+    assert.ok(!out.includes("export const a = 1;"));
+    assert.ok(out.includes("[edit block omitted: new.ts]"));
   });
 });
