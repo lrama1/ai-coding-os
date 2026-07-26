@@ -9,6 +9,7 @@ import { LogChannel } from "./logChannel";
 import { FlowGraphViewProvider } from "./flowGraphViewProvider";
 import { HostMessage, WebviewMessage, Provider } from "../shared/types";
 import { MSG } from "../shared/constants";
+import { decideAutoApprove } from "../orchestration/remediationApproval";
 
 interface Deps {
   indexService: IndexService;
@@ -35,6 +36,14 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
   private keyMgmtPanel: vscode.WebviewPanel | undefined;
   private taskGraphPanel: vscode.WebviewPanel | undefined;
   private readonly disposables: vscode.Disposable[] = [];
+
+  /**
+   * The file paths the user approved in the current approval session, and
+   * how many remediation rounds may still be fast-tracked against them.
+   * Reset on every explicit (modal) approval; consumed by auto-approvals.
+   */
+  private approvedFilePaths: string[] = [];
+  private autoApproveRoundsLeft = 0;
 
   constructor(private ctx: vscode.ExtensionContext, private deps: Deps) {
     // Push status updates to the active sidebar view
@@ -250,6 +259,7 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
       case MSG.APPROVE_DIFFS:
         if (msg.approved) {
           const targetDir = this.deps.agentHost.getLastTargetDir();
+          this.beginApprovalSession(msg.diffs);
           const results = await this.deps.guardrails.applyApproved(msg.diffs, targetDir);
           if (this.reportApplyResults(target, results, targetDir)) {
             await this.resumeAfterApproval(target);
@@ -331,6 +341,7 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
         );
         if (choice === "Approve & Apply") {
           const approved = pendingDiffs.map((d) => ({ ...d, approved: true }));
+          this.beginApprovalSession(approved);
           const results = await this.deps.guardrails.applyApproved(approved, targetDir);
           if (this.reportApplyResults(target, results, targetDir)) {
             await this.resumeAfterApproval(target);
@@ -381,11 +392,59 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
     }
   }
 
+  /**
+   * Start a new approval session: remember what the user said yes to, and
+   * arm the auto-approve budget for remediation rounds that stay inside it.
+   */
+  private beginApprovalSession(approvedDiffs: import("../shared/types").DiffEntry[]): void {
+    this.approvedFilePaths = [...new Set(approvedDiffs.map((d) => d.filePath))];
+    const cfg = vscode.workspace.getConfiguration("aiCodingOS.approval");
+    this.autoApproveRoundsLeft = Math.max(0, Math.min(cfg.get<number>("autoApproveRemediationRounds", 3), 10));
+  }
+
+  /** Add newly approved files to the session instead of replacing it. */
+  private widenApprovalSession(approvedDiffs: import("../shared/types").DiffEntry[]): void {
+    this.approvedFilePaths = [...new Set([...this.approvedFilePaths, ...approvedDiffs.map((d) => d.filePath)])];
+    const cfg = vscode.workspace.getConfiguration("aiCodingOS.approval");
+    this.autoApproveRoundsLeft = Math.max(0, Math.min(cfg.get<number>("autoApproveRemediationRounds", 3), 10));
+  }
+
   /** Present the same modal approval flow for remediation diffs produced after verification. */
   private async presentContinuationApproval(
     pendingDiffs: import("../shared/types").DiffEntry[],
     target: vscode.WebviewView | vscode.WebviewPanel
   ): Promise<void> {
+    // The user already approved this change; a fix that only touches the
+    // approved files is the same decision, not a new one. Apply it without
+    // another modal — logged and snapshotted like any other apply, and the
+    // round budget keeps a non-converging repair loop from landing code
+    // unattended forever.
+    const cfg = vscode.workspace.getConfiguration("aiCodingOS.approval");
+    const decision = decideAutoApprove(pendingDiffs, this.approvedFilePaths, {
+      enabled: cfg.get<boolean>("autoApproveRemediation", true),
+      roundsRemaining: this.autoApproveRoundsLeft,
+    });
+    if (decision.approve) {
+      this.autoApproveRoundsLeft--;
+      this.deps.audit.log("diff", `Auto-approved remediation: ${decision.reason} (${this.autoApproveRoundsLeft} fast-track round(s) left)`);
+      this.post(target, {
+        type: "info",
+        message: `Remediation applied automatically — ${decision.reason}. Use "AI Coding OS: Rollback" to undo.`,
+      });
+      const targetDir = this.deps.agentHost.getLastTargetDir();
+      const results = await this.deps.guardrails.applyApproved(
+        pendingDiffs.map((diff) => ({ ...diff, approved: true })),
+        targetDir
+      );
+      if (this.reportApplyResults(target, results, targetDir, "remediation")) {
+        await this.resumeAfterApproval(target);
+      }
+      return;
+    }
+    if (this.approvedFilePaths.length > 0) {
+      this.deps.audit.log("diff", `Remediation needs manual approval: ${decision.reason}`);
+    }
+
     const fileNames = pendingDiffs.map((diff) => diff.filePath.replace(/\\/g, "/").split("/").pop() ?? diff.filePath);
     const fileList = fileNames.length <= 5
       ? fileNames.join("\n  • ")
@@ -401,10 +460,11 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
       return;
     }
     const targetDir = this.deps.agentHost.getLastTargetDir();
-    const results = await this.deps.guardrails.applyApproved(
-      pendingDiffs.map((diff) => ({ ...diff, approved: true })),
-      targetDir
-    );
+    const approved = pendingDiffs.map((diff) => ({ ...diff, approved: true }));
+    // An explicit yes on files outside the original set WIDENS the approved
+    // scope (union, not replacement) and re-arms the fast-track budget.
+    this.widenApprovalSession(approved);
+    const results = await this.deps.guardrails.applyApproved(approved, targetDir);
     if (this.reportApplyResults(target, results, targetDir, "remediation")) {
       await this.resumeAfterApproval(target);
     }

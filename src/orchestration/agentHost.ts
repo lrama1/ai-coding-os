@@ -17,6 +17,10 @@ import { Agent, AgentRunContext, AgentRunResult, ConversationTurn } from "./agen
 import { buildRecoveryGuidance } from "./recoveryGuidance";
 import { collectDiagnostics } from "../execution/diagnosticsCollector";
 import { buildDiagnosticsReport, buildRepairPrompt } from "../execution/diagnosticsReport";
+import { shadowTypecheck, formatShadowDiagnostics, ShadowDiagnostic } from "../execution/shadowTypecheck";
+import { projectDiffs, collectImportNeighbours, newDiagnostics, ProjectedFile } from "./stagedProjection";
+import { SiblingScopes, classifyProposedPath, planWriteScopes } from "./scopePolicy";
+import { buildSetupSteps, formatStepsMarkdown } from "./nextSteps";
 import { ArchitectAgent } from "./agents/architectAgent";
 import { RefactorAgent } from "./agents/refactorAgent";
 import { TestAgent } from "./agents/testAgent";
@@ -70,11 +74,23 @@ export class AgentHost implements vscode.Disposable {
   private readonly busEmitter = new vscode.EventEmitter<{ runId: string; bus: AgentMessageBus }>();
   readonly onMessageBus = this.busEmitter.event;
 
+  /** Emitted when a run's stack-aware setup steps are derived (for the Flow Graph panel). */
+  private readonly setupStepsEmitter = new vscode.EventEmitter<{ runId: string; steps: string[] }>();
+  readonly onSetupSteps = this.setupStepsEmitter.event;
+
   /** The target directory from the last scaffold run (for approval flow). */
   private lastTargetDir: string | undefined;
   private readonly permissions = new PermissionStore();
   /** Run state retained between diff proposal and explicit user approval. */
   private pendingApprovalContinuation: PendingApprovalContinuation | undefined;
+  /**
+   * A generated project waiting to be offered to the user — deferred until
+   * the run is COMPLETELY finished. The pipeline "completing" is not that
+   * moment: approval, post-approval verification, and healing all happen
+   * after it, and an open-project prompt racing a healing loop invites the
+   * user to reload the window out from under a running repair.
+   */
+  private pendingProjectOffer: string | undefined;
 
   /** Current task graph nodes (for live UI updates). */
   private currentNodes: TaskGraphNode[] = [];
@@ -206,6 +222,19 @@ export class AgentHost implements vscode.Disposable {
       result.taskGraph = initialGraph;
     }
     if (result.diffs?.some((diff) => !diff.approved)) {
+      // Verify before asking. The user should be approving a change that is
+      // already known to compile, not discovering after the click that it
+      // does not — every error found post-approval costs a whole extra
+      // approve→verify→fix cycle.
+      try {
+        result.diffs = await this.preApprovalTypecheck(
+          result.diffs,
+          result.targetDir ?? this.lastTargetDir,
+          { prompt: opts.prompt, conversationHistory: opts.conversationHistory, onProgress: opts.onProgress }
+        );
+      } catch (e: any) {
+        this.audit.log("agent", `Pre-approval typecheck failed (${e?.message ?? e}); proceeding to approval unchecked`);
+      }
       this.pendingApprovalContinuation = {
         runId,
         prompt: opts.prompt,
@@ -219,8 +248,237 @@ export class AgentHost implements vscode.Disposable {
       this.audit.log("agent", "Run paused for diff approval; verification will resume after approved changes are applied");
     } else {
       this.pendingApprovalContinuation = undefined;
+      // Nothing awaits approval, so the run is truly over — now is the
+      // right moment to offer the generated project.
+      this.maybeOfferGeneratedProject();
     }
     return result;
+  }
+
+  /**
+   * Offer the freshly generated project once the run is idle.
+   *
+   * Modal by design: finishing a whole project generation is a milestone,
+   * and the earlier corner toast was dismissed by accident or missed
+   * entirely. Modal is only safe BECAUSE this fires when nothing is running
+   * — the check below refuses to show it while an approval (and therefore
+   * more verification) is still pending.
+   */
+  private maybeOfferGeneratedProject(): void {
+    const targetDir = this.pendingProjectOffer;
+    if (!targetDir) return;
+    if (this.pendingApprovalContinuation) return; // run not actually over
+    this.pendingProjectOffer = undefined;
+
+    const OPEN_NEW = "Open in New Window";
+    const OPEN_HERE = "Open Here (reloads this window)";
+    void vscode.window
+      .showInformationMessage(
+        "AI Coding OS — your project is ready",
+        {
+          modal: true,
+          detail:
+            `Generated at:\n${targetDir}\n\n` +
+            `“${OPEN_NEW}” keeps this window and this run's results untouched.\n` +
+            `“${OPEN_HERE}” reloads this window and ends the current AI Coding OS session.\n\n` +
+            `You can also open it later with the command “AI Coding OS: Open Generated Project”.`,
+        },
+        OPEN_NEW,
+        OPEN_HERE
+      )
+      .then((choice) => {
+        if (choice === OPEN_NEW) {
+          void vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(targetDir), { forceNewWindow: true });
+        } else if (choice === OPEN_HERE) {
+          void vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(targetDir), { forceNewWindow: false });
+        }
+        // Esc/Cancel: the command palette fallback still knows the path.
+      });
+  }
+
+  /**
+   * Typecheck the staged diffs before the user is asked to approve them.
+   *
+   * Projects the diffs onto in-memory copies of the current files (through
+   * the same reconciler the real apply uses), shadow-compiles the outcome
+   * together with one hop of imported neighbours, and — when the edits
+   * introduce NEW errors — gives the implementation worker one chance to fix
+   * them. Repair diffs are appended after the originals, so at apply time
+   * they see exactly the projected content their SEARCH blocks were written
+   * against.
+   *
+   * Also surfaces, before the approval dialog, any diff that the apply step
+   * would reject as ambiguous — previously the user approved 68 files and
+   * found out afterwards that 2 of them never landed.
+   *
+   * Returns the (possibly extended) diff list. Never throws in a way that
+   * blocks approval: this is a net under the run, not a new gate.
+   */
+  private async preApprovalTypecheck(
+    diffs: DiffEntry[],
+    targetDir: string | undefined,
+    opts: {
+      prompt: string;
+      conversationHistory?: ConversationTurn[];
+      onProgress?: (phase: string, message: string) => void;
+    }
+  ): Promise<DiffEntry[]> {
+    const cfg = vscode.workspace.getConfiguration("aiCodingOS.approval");
+    if (!cfg.get<boolean>("preApprovalTypecheck", true)) return diffs;
+
+    // Scaffold entries are already on disk and were already checked (layer
+    // typecheck + verifier); only genuinely staged edits need projecting.
+    const staged = diffs.filter((d) => !d.approved && !d.writtenToDisk);
+    if (staged.length === 0) return diffs;
+    // Only TypeScript outcomes can be shadow-checked today.
+    if (!staged.some((d) => /\.(ts|tsx)$/.test(d.filePath))) return diffs;
+
+    const root = targetDir ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const readFile = async (p: string): Promise<string | undefined> => {
+      const abs = path.isAbsolute(p) ? p : root ? path.join(root, p) : p;
+      try {
+        return Buffer.from(await vscode.workspace.fs.readFile(vscode.Uri.file(abs))).toString("utf8");
+      } catch {
+        return undefined;
+      }
+    };
+
+    opts.onProgress?.("verifying", "Typechecking the proposed changes before approval…");
+
+    const projection = await projectDiffs(staged, readFile);
+    for (const r of projection.rejected) {
+      // Found now instead of at apply time. The run still pauses for
+      // approval; the difference is the user hears about it up front.
+      this.audit.log("diff", `Pre-approval: diff for ${r.path} would be rejected at apply time — ${r.error}`);
+    }
+    if (projection.projected.length === 0) return diffs;
+
+    // Baseline vs outcome, both with the same one-hop neighbours: an error
+    // that exists before the edits is not the edits' fault, and a repair
+    // agent sent after pre-existing debt will rewrite code nobody asked
+    // about.
+    const have = new Set(projection.projected.map((f) => f.path));
+    const neighbours = await collectImportNeighbours(projection.projected, have, readFile);
+    const baselineFiles: ProjectedFile[] = [...projection.originals, ...neighbours];
+    const outcomeFiles: ProjectedFile[] = [...projection.projected, ...neighbours];
+
+    let introduced: ShadowDiagnostic[];
+    try {
+      const baseline = shadowTypecheck(baselineFiles);
+      const outcome = shadowTypecheck(outcomeFiles);
+      introduced = newDiagnostics(baseline.diagnostics, outcome.diagnostics);
+    } catch (e: any) {
+      this.audit.log("agent", `Pre-approval shadow typecheck unavailable (${e?.message ?? e})`);
+      return diffs;
+    }
+
+    if (introduced.length === 0) {
+      this.audit.log("agent", `Pre-approval typecheck: ${projection.projected.length} projected file(s) introduce no new errors`);
+      return diffs;
+    }
+
+    this.audit.log(
+      "agent",
+      `Pre-approval typecheck: the staged edits introduce ${introduced.length} error(s); requesting a repair before approval`
+    );
+    opts.onProgress?.(
+      "remediating",
+      `Proposed changes introduce ${introduced.length} compile error(s); repairing before asking for approval…`
+    );
+
+    const affected = new Set(introduced.map((d) => d.filePath));
+    const projectedByPath = new Map(projection.projected.map((f) => [f.path, f]));
+    const contentSections = [...affected]
+      .map((p) => projectedByPath.get(p))
+      .filter((f): f is ProjectedFile => !!f)
+      .map((f) => `#### ${f.path} (content AFTER the proposed edits)\n\n\`\`\`\n${f.content}\n\`\`\``);
+
+    const stamp = Date.now();
+    const repairInstance: AgentInstance = {
+      instanceId: `pre-approval-repair-${stamp}`,
+      workerId: "refactor",
+      roleId: "software-engineer",
+      nodeId: `pre-approval-repair-${stamp}`,
+      displayName: "Pre-approval Typecheck Repair",
+      domain: "integration",
+      readScopes: ["**"],
+      writeScopes: ["**"],
+    };
+
+    let repair: { diffs?: DiffEntry[] };
+    try {
+      repair = await this.runSingleAgent("refactor", {
+        prompt: [
+          "Changes you are helping with have been drafted but NOT applied yet.",
+          "A typecheck of the drafted outcome found new compile errors that the draft introduces.",
+          "Propose the smallest SEARCH/REPLACE fixes for these errors.",
+          "",
+          "IMPORTANT: your SEARCH blocks must match the drafted content shown below",
+          "(the state AFTER the pending edits), not the file as it exists on disk.",
+          "",
+          `## New compile errors\n\n${formatShadowDiagnostics(introduced)}`,
+          "",
+          `## Drafted content\n\n${contentSections.join("\n\n")}`,
+          "",
+          `## Original request\n\n${opts.prompt}`,
+        ].join("\n"),
+        targetDir,
+        roleId: "software-engineer",
+        conversationHistory: opts.conversationHistory,
+        onProgress: opts.onProgress,
+        instance: repairInstance,
+      });
+    } catch (e: any) {
+      this.audit.log("agent", `Pre-approval repair pass failed (${e?.message ?? e}); proceeding with the original diffs`);
+      return diffs;
+    }
+
+    const repairDiffs = (repair.diffs ?? []).map((d) => ({ ...d, approved: false }));
+    if (repairDiffs.length === 0) return diffs;
+
+    // Validate the repairs the same way the apply will: project everything
+    // together and re-check. A repair that does not reconcile or that makes
+    // things worse is dropped, not shipped.
+    const combined = [...staged, ...repairDiffs];
+    const reProjection = await projectDiffs(combined, readFile);
+    const rejectedRepairPaths = new Set(
+      reProjection.rejected.map((r) => r.path).filter((p) => repairDiffs.some((d) => d.filePath === p))
+    );
+    const keptRepairs = repairDiffs.filter((d) => !rejectedRepairPaths.has(d.filePath));
+    if (keptRepairs.length === 0) {
+      this.audit.log("agent", "Pre-approval repair: no repair diff reconciled against the drafted content; keeping originals");
+      return diffs;
+    }
+
+    try {
+      const reOutcome = shadowTypecheck([
+        ...reProjection.projected,
+        ...(await collectImportNeighbours(
+          reProjection.projected,
+          new Set(reProjection.projected.map((f) => f.path)),
+          readFile
+        )),
+      ]);
+      const baseline = shadowTypecheck(baselineFiles);
+      const remaining = newDiagnostics(baseline.diagnostics, reOutcome.diagnostics);
+      if (remaining.length >= introduced.length) {
+        this.audit.log(
+          "agent",
+          `Pre-approval repair did not reduce the error count (${introduced.length} → ${remaining.length}); keeping originals`
+        );
+        return diffs;
+      }
+      this.audit.log(
+        "agent",
+        `Pre-approval repair reduced new errors ${introduced.length} → ${remaining.length}; ` +
+          `${keptRepairs.length} repair diff(s) appended to the approval set`
+      );
+    } catch {
+      // If the re-check itself breaks, the validated projection is still
+      // better evidence than nothing — keep the repairs.
+    }
+
+    return [...diffs, ...keptRepairs];
   }
 
   /** Create a visible graph immediately for every top-level prompt. */
@@ -324,6 +582,9 @@ export class AgentHost implements vscode.Disposable {
         this.nodeUpdateEmitter.fire({ runId: continuation.runId, node: verifierNode });
       }
       const appliedOriginal = this.markOriginalResultApplied(continuation.originalResult);
+      // Verification is done and no remediation was proposed — the run is
+      // now genuinely over, so the deferred project offer (if any) can show.
+      this.maybeOfferGeneratedProject();
       return {
         result: `${appliedOriginal}\n\n---\n\n## Post-approval continuation\n${verification.result}`,
         diffs: continuation.diffs?.map((diff) => ({ ...diff, approved: true })),
@@ -785,16 +1046,55 @@ ${buildRecoveryGuidance(failure)}`;
     // workspace root so absolute generated-project paths become client/**
     // or server/** rather than remaining absolute paths.
     const root = targetDir ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "";
-    const { minimatch } = require("../util/glob") as typeof import("../util/glob");
+    // Scopes exist to keep CONCURRENT workers off each other's files. A path
+    // outside this worker's scopes is therefore only a violation when a
+    // worker that can run at the same time claims it; a path nobody claims
+    // is planner under-declaration (the same disease dependsOn has), and
+    // rejecting it kills a run that guardrails + approval would have caught
+    // anyway if it were actually wrong.
+    const siblings = this.concurrentSiblingScopes(instance);
     for (const diff of diffs) {
       const relative = root && path.isAbsolute(diff.filePath)
         ? path.relative(root, diff.filePath).replace(/\\/g, "/")
         : diff.filePath.replace(/\\/g, "/");
-      const allowed = instance.writeScopes.some((scope) => scope === "**" || minimatch(relative, scope));
-      if (!allowed) {
-        throw new Error(`Worker ${instance.instanceId} proposed ${diff.filePath} outside write scopes: ${instance.writeScopes.join(", ")}`);
+      const verdict = classifyProposedPath(relative, instance.writeScopes, siblings);
+      if (verdict.verdict === "claimed") {
+        throw new Error(
+          `Worker ${instance.instanceId} proposed ${diff.filePath}, which belongs to concurrent worker ` +
+            `${verdict.claimedBy}. Coordinate through the plan: depend on that worker or leave the file to it.`
+        );
+      }
+      if (verdict.verdict === "unclaimed") {
+        this.audit.log(
+          "agent",
+          `Worker ${instance.instanceId} wrote ${relative} outside its declared scopes ` +
+            `(${instance.writeScopes.join(", ")}) — allowed: no concurrent worker claims it`
+        );
       }
     }
+  }
+
+  /** Write scopes of workers that may run concurrently with this instance. */
+  private concurrentSiblingScopes(instance: AgentInstance): SiblingScopes[] {
+    const nodes = this.currentNodes;
+    const self = nodes.find((n) => n.id === instance.nodeId);
+    if (!self) return [];
+    const graph: TaskGraph = { id: "", createdAt: 0, nodes };
+    return nodes
+      .filter(
+        (n) =>
+          n.id !== self.id &&
+          (n.writeScopes?.length ?? 0) > 0 &&
+          n.agentId !== "scaffold" &&
+          // Ordered nodes never run concurrently; their files are handed
+          // over deliberately (integration workers edit both sides).
+          !this.nodeDependsOn(graph, n.id, self.id) &&
+          !this.nodeDependsOn(graph, self.id, n.id)
+      )
+      .map((n) => ({
+        label: n.instanceId ?? n.id,
+        writeScopes: (n.writeScopes ?? []).filter((s) => s !== "**"),
+      }));
   }
 
   /**
@@ -1139,6 +1439,10 @@ ${buildRecoveryGuidance(failure)}`;
     const conversation = bus.getAll();
     const unsuccessfulNodes = taskGraph.nodes.filter((n) => n.status === "failed" || n.status === "skipped");
     const developerNextSteps = this.buildDeveloperNextSteps(allDiffs, taskGraph, outputs);
+    // The Flow Graph's "Next steps" panel shows the same handoff, rendered
+    // with commands as code, so the answer to "how do I run this?" lives
+    // where the user watches the run finish.
+    this.setupStepsEmitter.fire({ runId: opts.runId, steps: developerNextSteps });
     const summary = [
       ...(guardrailWarning ? [`> ⚠️ ${guardrailWarning}`, ""] : []),
       "## Execution plan",
@@ -1172,7 +1476,10 @@ ${buildRecoveryGuidance(failure)}`;
         : "## No file changes proposed",
       "",
       "## Developer next steps",
-      ...developerNextSteps.map((step) => `- ${step}`),
+      // Steps can be multi-line (a fenced command block under the
+      // instruction). Indent continuation lines so the markdown list holds
+      // together and the sidebar's re-parse can find the step boundaries.
+      ...developerNextSteps.map((step) => `- ${step.split("\n").join("\n  ")}`),
       "",
       ...(allFiles.length > 0 || hasScaffoldNode
         ? [
@@ -1189,12 +1496,20 @@ ${buildRecoveryGuidance(failure)}`;
       messages: conversation.length,
     });
 
-    // 5. Add the scaffolded project folder to the VS Code workspace.
-    //    This is deferred until after the pipeline completes because adding
-    //    the first workspace folder triggers an extension host restart,
-    //    which would kill the running pipeline.
+    // 5. Surface the scaffolded project folder.
+    //    With a workspace already open, adding the folder is cheap and
+    //    restart-free, so do it now. In an EMPTY window it must wait:
+    //    approval, post-approval verification, and healing all run after
+    //    this point, and the open-project offer (which can reload the
+    //    window) must not race them — runPrompt/resumeAfterApproval fire it
+    //    once nothing is pending.
     if (scaffoldTargetDir) {
-      await this.addFolderToWorkspace(scaffoldTargetDir);
+      if ((vscode.workspace.workspaceFolders?.length ?? 0) > 0) {
+        await this.addFolderToWorkspace(scaffoldTargetDir);
+      } else {
+        this.pendingProjectOffer = scaffoldTargetDir;
+        this.audit.log("agent", `Scaffold: project offer for ${scaffoldTargetDir} deferred until the run completes`);
+      }
     }
 
     bus.dispose();
@@ -1202,13 +1517,26 @@ ${buildRecoveryGuidance(failure)}`;
   }
 
   /** Create a concise, actionable developer handoff from worker output and changed manifests. */
-  private buildDeveloperNextSteps(diffs: DiffEntry[], taskGraph: TaskGraph, outputs: Map<string, string>): string[] {
+  private buildDeveloperNextSteps(diffs: DiffEntry[], taskGraph: TaskGraph, _outputs: Map<string, string>): string[] {
     const steps: string[] = [];
     const pending = diffs.filter((diff) => !diff.approved);
     if (pending.length > 0) {
       steps.push("Approve or reject the proposed changes in the VS Code confirmation dialog.");
     }
 
+    // Stack-aware setup: derived from the files that exist, not from command
+    // names spotted in prose. Answers venv/install/run for every package the
+    // run produced, with commands as fenced markdown the UI renders as code.
+    try {
+      const generated = diffs
+        .filter((diff) => diff.after !== "")
+        .map((diff) => ({ path: diff.filePath.replace(/\\/g, "/"), content: diff.after }));
+      steps.push(...formatStepsMarkdown(buildSetupSteps(generated)));
+    } catch (e: any) {
+      this.audit.log("agent", `Setup-step derivation failed (${e?.message ?? e})`);
+    }
+
+    // Non-obvious scripts a manifest declares (db init/seed/migrate).
     const commands = new Set<string>();
     for (const diff of diffs) {
       if (!/package\.json$/i.test(diff.filePath)) continue;
@@ -1217,16 +1545,11 @@ ${buildRecoveryGuidance(failure)}`;
         for (const script of Object.keys(pkg.scripts ?? {})) {
           if (/(?:init|seed|migrate).*(?:db|database)|(?:db|database).*(?:init|seed|migrate)/i.test(script)) {
             const directory = path.dirname(diff.filePath).replace(/\\/g, "/");
-            commands.add(`${directory === "." ? "" : `in ${directory}: `}npm run ${script}`);
+            commands.add(`${directory === "." ? "" : `(in \`${directory}\`) `}\`npm run ${script}\``);
           }
         }
       } catch {
         // A malformed manifest is reported by runtime verification instead.
-      }
-    }
-    for (const output of outputs.values()) {
-      for (const match of output.matchAll(/\b(?:npm|pnpm|yarn)\s+run\s+[\w:-]+/g)) {
-        commands.add(match[0]);
       }
     }
     for (const command of Array.from(commands).slice(0, 5)) {
@@ -1337,38 +1660,38 @@ ${buildRecoveryGuidance(failure)}`;
    * Repair model-emitted broad scopes before scheduling. Models vary in how
    * strictly they follow the scope schema; a valid full-stack request should
    * not fail merely because a planner emitted `**` for both domain workers.
+   *
+   * The one rule that must survive every future edit here: **a specific
+   * scope is the plan's intent — repair only what is broad, empty, or
+   * mis-rooted, never replace specifics with domain defaults.** An earlier
+   * version unioned canonical scopes into every domain worker and then
+   * "resolved" the guaranteed overlap by resetting BOTH workers to
+   * canonical, which destroyed a renderer-library worker's
+   * `packages/questionnaire-renderer/**` and killed the whole run when the
+   * worker then did exactly what its prompt said.
    */
   private normalizeParallelWorkerScopes(taskGraph: TaskGraph, targetDir?: string): void {
-    // First make individual domain workers tolerant of common project layouts.
-    // Some models emit only "frontend/**" but then correctly need to update
-    // the root workspace manifest. Add canonical sibling paths up front;
-    // broad scopes are replaced rather than preserved.
     for (const node of taskGraph.nodes) {
       if (targetDir) {
         node.readScopes = this.normalizeScopePatterns(node.readScopes ?? ["**"], targetDir);
         node.writeScopes = this.normalizeScopePatterns(node.writeScopes ?? [], targetDir);
       }
       this.widenReadScope(node);
-      const canonical = this.canonicalDomainWriteScopes(node);
-      if (!canonical) continue;
-      const current = node.writeScopes ?? [];
       if (node.agentId === "scaffold") {
         // Scaffold owns the selected target directory. Model-provided scopes
         // such as "full-stack-03/**" are redundant and become incorrect once
         // the host strips the duplicated target-folder path prefix.
-        if (current.join("|") !== canonical.join("|")) {
-          node.writeScopes = canonical;
+        const current = node.writeScopes ?? [];
+        if (current.join("|") !== "**") {
+          node.writeScopes = ["**"];
           node.logs.push("Write scope normalized to entire selected target (**)");
         }
         continue;
       }
-      const hasBroadScope = current.some((scope) => scope === "**" || scope === "src/**");
-      const normalized = hasBroadScope
-        ? canonical
-        : Array.from(new Set([...current, ...canonical]));
-      if (normalized.join("|") !== current.join("|")) {
-        node.writeScopes = normalized;
-        node.logs.push(`Write scope normalized to ${normalized.join(", ")}`);
+      const plan = planWriteScopes(node.writeScopes ?? [], this.canonicalDomainWriteScopes(node));
+      if (plan.changed) {
+        node.writeScopes = plan.scopes;
+        node.logs.push(`Write scope normalized to ${plan.scopes.join(", ")} (${plan.reason})`);
       }
     }
 
@@ -1379,23 +1702,10 @@ ${buildRecoveryGuidance(failure)}`;
         if (this.nodeDependsOn(taskGraph, left.id, right.id) || this.nodeDependsOn(taskGraph, right.id, left.id)) continue;
         if (!this.scopesOverlap(left.writeScopes ?? [], right.writeScopes ?? [])) continue;
 
-        const normalizedLeft = this.canonicalDomainWriteScopes(left);
-        const normalizedRight = this.canonicalDomainWriteScopes(right);
-        if (normalizedLeft && normalizedRight) {
-          left.writeScopes = normalizedLeft;
-          right.writeScopes = normalizedRight;
-          left.logs.push(`Write scope normalized to ${normalizedLeft.join(", ")}`);
-          right.logs.push(`Write scope normalized to ${normalizedRight.join(", ")}`);
-          this.audit.log("agent", `Normalized overlapping worker scopes: ${left.instanceId} / ${right.instanceId}`, {
-            leftScopes: normalizedLeft,
-            rightScopes: normalizedRight,
-          });
-        }
-
-        if (!this.scopesOverlap(left.writeScopes ?? [], right.writeScopes ?? [])) continue;
-
-        // Unknown/shared domains cannot safely write in parallel. Serialize
-        // deterministically rather than rejecting the entire task graph.
+        // Two workers genuinely claim the same paths. Serializing preserves
+        // both workers' intent at the cost of parallelism; rewriting their
+        // scopes preserves parallelism at the cost of correctness. Intent
+        // wins — a serialized run finishes, a mis-scoped one dies.
         right.dependsOn = right.dependsOn ?? [];
         if (!right.dependsOn.includes(left.id)) {
           right.dependsOn.push(left.id);
@@ -1475,6 +1785,19 @@ ${buildRecoveryGuidance(failure)}`;
     );
     if (alreadyInWorkspace) {
       this.audit.log("agent", `Scaffold: ${targetDir} already in workspace`);
+      return;
+    }
+    // Adding the FIRST workspace folder restarts the extension host — which
+    // wipes the Output channel, drops any pending approval continuation, and
+    // loses the in-memory generation context. In an empty window the project
+    // is never auto-added: defer to the end-of-run modal offer instead
+    // (maybeOfferGeneratedProject), which fires only when nothing is pending.
+    if ((vscode.workspace.workspaceFolders?.length ?? 0) === 0) {
+      this.audit.log(
+        "agent",
+        `Scaffold: ${targetDir} not auto-added — no workspace is open; deferring the open-project offer to run completion`
+      );
+      this.pendingProjectOffer = targetDir;
       return;
     }
     const added = vscode.workspace.updateWorkspaceFolders(
@@ -1562,5 +1885,6 @@ ${buildRecoveryGuidance(failure)}`;
     this.emitter.dispose();
     this.graphEmitter.dispose();
     this.busEmitter.dispose();
+    this.setupStepsEmitter.dispose();
   }
 }

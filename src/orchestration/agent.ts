@@ -11,6 +11,8 @@ import { loadConventions } from "./conventions";
 import { buildFormatCorrection, diagnoseEditBlocks, summarizeEditBlocks } from "./editBlocks";
 import { buildHistoryBlock } from "./historyBudget";
 import { AGENT_TOOLS, createToolExecutor, TOOL_USE_RULES } from "./agentTools";
+import { editorStateBoost, formatEditorState, hasEditorSignal } from "../context/editorState";
+import { collectEditorState } from "../context/editorStateCollector";
 
 /**
  * AgentRunContext — everything an agent needs to execute a single task.
@@ -385,11 +387,28 @@ export abstract class Agent {
       vscode.workspace.getConfiguration("aiCodingOS.context").get<number>("maxTokens", 48000)
     );
 
+    // What the user is looking at is the strongest relevance signal there
+    // is: "fix this" means the active file, not the semantically nearest
+    // one. Feeds ranking as a boost and the prompt as an evidence section.
+    // Scaffold runs into a separate targetDir get nothing — the open
+    // editors belong to a different project there.
+    const editorSignals = vscode.workspace
+      .getConfiguration("aiCodingOS.context")
+      .get<boolean>("editorSignals", true);
+    const useEditorState = editorSignals && (!ctx.targetDir || ctx.targetDir === this.workspaceRoot());
+    const editorState = useEditorState ? collectEditorState() : undefined;
+    const editorBoost = editorState && hasEditorSignal(editorState) ? editorStateBoost(editorState) : undefined;
+
+    const combinedBoost =
+      opts?.boost && editorBoost
+        ? (p: string) => opts.boost!(p) + editorBoost(p)
+        : opts?.boost ?? editorBoost;
+
     const result = await assembleContext({
       prompt: ctx.prompt,
       root,
       budgetTokens,
-      boost: opts?.boost,
+      boost: combinedBoost,
       source: {
         listFiles: (r) => ctx.tools.listFiles(r),
         readFile: (f) => ctx.tools.readFile(f),
@@ -401,9 +420,12 @@ export abstract class Agent {
     ctx.audit.log(
       "context",
       `${this.id}: ${result.includedFiles.length} file(s) in full (~${result.estimatedTokens} tokens), ` +
-        `${result.omittedFiles.length} omitted`
+        `${result.omittedFiles.length} omitted` +
+        (editorBoost ? `; editor state included (active: ${editorState?.activeFile ?? "none"})` : "")
     );
-    return result.text;
+
+    const editorSection = editorState && hasEditorSignal(editorState) ? formatEditorState(editorState) : "";
+    return editorSection ? `${editorSection}\n\n---\n\n${result.text}` : result.text;
   }
 
   /** First workspace folder path, if a workspace is open. */

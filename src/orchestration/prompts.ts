@@ -49,9 +49,13 @@ Rules:
 - Prefer parallel nodes (no dependsOn) when tasks are independent.
 - For full-stack work that has clear directory boundaries, create separate
   frontend and backend "refactor" instances with non-overlapping writeScopes.
-- Frontend workers must use only "client/**" and/or "frontend/**"; backend
-  workers must use only "server/**" and/or "backend/**". Never assign "**",
-  "src/**", or a shared root scope to parallel frontend/backend workers.
+- writeScopes must name the directories the worker's own prompt tells it to
+  write in — they are enforced, so a mismatch kills the worker. A frontend
+  app worker typically owns "client/**" or "frontend/**"; a backend worker
+  "server/**" or "backend/**"; a worker building a shared or publishable
+  package owns that package's directory (for example
+  "packages/renderer/**" or "lib/**"). Never assign "**", "src/**", or a
+  shared root scope to parallel workers.
 - If separate workers must modify a shared manifest or configuration file,
   create a later integration worker for that file instead of overlapping their
   write scopes.

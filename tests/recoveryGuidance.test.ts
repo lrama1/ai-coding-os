@@ -26,4 +26,14 @@ describe("buildRecoveryGuidance", () => {
     const out = buildRecoveryGuidance("could not read 20 files from disk");
     assert.ok(/materially different strategy/i.test(out));
   });
+
+  it("tells a worker that edited a teammate's file to stay in its lane, not change approach", () => {
+    const out = buildRecoveryGuidance(
+      "Worker renderer-library-004 proposed client/src/App.tsx, which belongs to concurrent worker frontend-ui-002. Coordinate through the plan."
+    );
+    assert.ok(/teammate/i.test(out));
+    assert.ok(/do not switch strategies/i.test(out));
+    assert.ok(/message bus/i.test(out));
+    assert.ok(!/materially different strategy/i.test(out));
+  });
 });

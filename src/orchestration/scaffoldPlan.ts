@@ -338,6 +338,93 @@ export function buildFilePrompt(opts: FilePromptOptions): string {
   return sections.join("\n\n---\n\n");
 }
 
+export interface RepairPromptOptions {
+  /** The user's original request. */
+  request: string;
+  /** Every planned file. */
+  plan: PlannedFile[];
+  /** The file being repaired. */
+  target: PlannedFile;
+  /** The content that was generated for it. */
+  currentContent: string;
+  /** Compiler diagnostics for this file, already formatted one per line. */
+  diagnostics: string[];
+  /** Files already generated, for import context. */
+  generated: GeneratedFile[];
+  /** Token budget for replayed file contents. */
+  budgetTokens?: number;
+}
+
+/**
+ * Build the prompt to repair one file the shadow typecheck flagged.
+ *
+ * This runs while the scaffold agent still holds the manifest, so the repair
+ * costs one short completion instead of a healBuild round (install + build +
+ * a fresh LLM call that has to reconstruct intent from stack traces). Only
+ * the files the diagnostics implicate are replayed — the target itself, then
+ * its dependencies — because a repair prompt drowning in unrelated files is
+ * how fixes drift into rewrites.
+ */
+export function buildRepairPrompt(opts: RepairPromptOptions): string {
+  const budget = Math.max(0, opts.budgetTokens ?? 12000);
+  const byPath = new Map(opts.generated.map((g) => [g.path, g]));
+
+  // Dependencies referenced by the diagnostics matter most; then declared
+  // deps; then contract files.
+  const ordered: GeneratedFile[] = [];
+  const taken = new Set<string>([opts.target.path]);
+  const take = (g: GeneratedFile | undefined) => {
+    if (!g || taken.has(g.path)) return;
+    taken.add(g.path);
+    ordered.push(g);
+  };
+  const diagText = opts.diagnostics.join("\n");
+  for (const g of opts.generated) {
+    const stem = g.path.split("/").pop() ?? "";
+    if (stem && diagText.includes(stem)) take(g);
+  }
+  for (const dep of opts.target.dependsOn) take(byPath.get(dep));
+  for (const g of opts.generated) {
+    if (isContractFile(g.path)) take(g);
+  }
+
+  const included: string[] = [];
+  let used = 0;
+  for (const g of ordered) {
+    const block = `#### ${g.path}\n\n\`\`\`\n${g.content}\n\`\`\``;
+    const cost = estimateTokens(block);
+    if (used + cost > budget) continue;
+    included.push(block);
+    used += cost;
+  }
+
+  const sections: string[] = [
+    `# Fix compile errors in exactly one file: ${opts.target.path}`,
+    `## Project request\n\n${opts.request}`,
+    `## Compile errors in ${opts.target.path}\n\n${opts.diagnostics.map((d) => `- ${d}`).join("\n")}`,
+    `## Current content of ${opts.target.path}\n\n\`\`\`\n${opts.currentContent}\n\`\`\``,
+  ];
+  if (included.length > 0) {
+    sections.push(`## Related files (already written — match their real exports)\n\n${included.join("\n\n")}`);
+  }
+  sections.push(
+    `## File manifest\n\nImport only from these paths.\n\n${formatManifest(opts.plan)}`
+  );
+  sections.push(
+    [
+      `## Rewrite ${opts.target.path} with the errors fixed`,
+      "",
+      "Fix ONLY what the errors require — do not restructure working code.",
+      "If an error says an import has no matching export, fix the IMPORTING side",
+      "to match the file that was already written; that file is the contract.",
+      "Output exactly one SEARCH/REPLACE block with an empty SEARCH section and",
+      `\`FILE: ${opts.target.path}\`. Write the complete corrected file.`,
+    ].join("\n")
+  );
+
+  return sections.join("\n\n---\n\n");
+}
+
 /** Compare paths without caring about separator style or a leading "./". */
 export function comparablePath(p: string): string {
   return p

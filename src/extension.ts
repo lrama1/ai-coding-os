@@ -22,7 +22,10 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
   const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "";
 
   const audit = new AuditLog();
-  const logChannel = new LogChannel("AI Coding OS");
+  // Global storage (not workspace storage): scaffolding into an empty window
+  // restarts the extension host when the folder is added, and the log must
+  // survive that — including when there was no workspace to store it under.
+  const logChannel = new LogChannel("AI Coding OS", ctx.globalStorageUri.fsPath);
   const indexService = new IndexService(ctx);
   const contextManager = new ContextManager(root);
   const modelRouter = new ModelRouter(ctx);
@@ -46,6 +49,9 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
   agentHost.onMessageBus(({ runId, bus }) => {
     bus.onMessage((msg) => flowGraphView.addAgentMessage(runId, msg));
   });
+
+  // Wire setup/run instructions to the flow graph's Next steps panel
+  agentHost.onSetupSteps(({ runId, steps }) => flowGraphView.setSetupSteps(runId, steps));
 
   ctx.subscriptions.push(audit, logChannel, indexService, contextManager, modelRouter, agentHost, testController, flowGraphView);
 

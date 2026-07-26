@@ -2,6 +2,7 @@ import { strict as assert } from "assert";
 import {
   diagnosticFiles,
   parseBuildDiagnostics,
+  parseNpmWorkspaceLocation,
   stripAnsi,
 } from "../src/execution/buildDiagnostics";
 
@@ -311,5 +312,60 @@ describe("diagnosticFiles", () => {
 
   it("returns nothing for no diagnostics", () => {
     assert.deepEqual(diagnosticFiles([]), []);
+  });
+});
+
+describe("parseNpmWorkspaceLocation", () => {
+  it("reads the failing workspace member's directory", () => {
+    const output = [
+      "npm error Lifecycle script `build` failed with error:",
+      "npm error code 1",
+      "npm error path d:\\proj\\packages\\questionnaire-renderer",
+      "npm error workspace @questionnaire/renderer@0.1.0",
+      "npm error location d:\\proj\\packages\\questionnaire-renderer",
+      "npm error command failed",
+    ].join("\n");
+    assert.equal(parseNpmWorkspaceLocation(output), "d:\\proj\\packages\\questionnaire-renderer");
+  });
+
+  it("takes the LAST location when several lifecycle hops fail", () => {
+    const output = [
+      "npm error location d:\\proj",
+      "some build output",
+      "npm error location d:\\proj\\packages\\renderer",
+    ].join("\n");
+    assert.equal(parseNpmWorkspaceLocation(output), "d:\\proj\\packages\\renderer");
+  });
+
+  it("understands the ERR! spelling and strips ANSI", () => {
+    const output = "\u001b[31mnpm ERR! location /home/u/proj/packages/lib\u001b[39m";
+    assert.equal(parseNpmWorkspaceLocation(output), "/home/u/proj/packages/lib");
+  });
+
+  it("returns undefined when npm printed no location", () => {
+    assert.equal(parseNpmWorkspaceLocation("tsc exited with 2 errors"), undefined);
+  });
+
+  it("does not confuse 'npm error path' or prose mentioning location", () => {
+    const output = ["npm error path d:\\proj\\pkg", "the location of the error is unknown"].join("\n");
+    assert.equal(parseNpmWorkspaceLocation(output), undefined);
+  });
+
+  it("parses the real questionnaire-renderer failure output", () => {
+    // Abbreviated from the actual failed run (tsup DTS build, TS6059).
+    const output = [
+      "> @questionnaire/renderer@0.1.0 build",
+      "> tsup",
+      "src/QuestionnaireRenderer.tsx(7,8): error TS6059: File 'd:/proj/packages/questionnaire-schema/src/index.ts' is not under 'rootDir' 'src'. 'rootDir' is expected to contain all source files.",
+      "npm error Lifecycle script `build` failed with error:",
+      "npm error code 1",
+      "npm error location d:\\proj\\packages\\questionnaire-renderer",
+      "npm error command failed",
+    ].join("\n");
+    assert.equal(parseNpmWorkspaceLocation(output), "d:\\proj\\packages\\questionnaire-renderer");
+    const diags = parseBuildDiagnostics(output);
+    assert.equal(diags.length, 1);
+    assert.equal(diags[0].code, "TS6059");
+    assert.equal(diags[0].filePath, "src/QuestionnaireRenderer.tsx");
   });
 });

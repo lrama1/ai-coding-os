@@ -2,6 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
 import { LanguageAdapter, RunTestOptions, RuntimeCheckResult, TestExecutionResult } from "./types";
+import { detectPackageManager, normalizeDriveLetter } from "./packageManager";
 import { TypeScriptAdapter } from "./typeScriptAdapter";
 import { PythonAdapter } from "./pythonAdapter";
 import { GoAdapter } from "./goAdapter";
@@ -248,7 +249,10 @@ export class ExecutionRunner {
     const checks: RuntimeCheckResult["checks"] = [];
     const stdout: string[] = [];
     const stderr: string[] = [];
-    const roots = this.findProjectRoots(cwd);
+    // vscode.Uri.fsPath lowercases the Windows drive letter, and pnpm matches
+    // workspace projects by case-sensitive path comparison — a lowercase-drive
+    // cwd makes `pnpm --recursive` log `No projects matched the filters`.
+    const roots = this.findProjectRoots(normalizeDriveLetter(cwd));
 
     for (const root of roots) {
       const adapter = await this.detectAdapter(root);
@@ -393,7 +397,21 @@ export class ExecutionRunner {
       const packagePath = path.join(cwd, "package.json");
       try {
         const pkg = JSON.parse(fs.readFileSync(packagePath, "utf8"));
-        const packageManager = fs.existsSync(path.join(cwd, "pnpm-lock.yaml")) ? "pnpm" : fs.existsSync(path.join(cwd, "yarn.lock")) ? "yarn" : "npm";
+        // Not lockfile-only: a freshly generated project has no lockfile yet,
+        // and installing a pnpm workspace with npm leaves every member
+        // package without node_modules (npm does not read
+        // pnpm-workspace.yaml). The detector also reads workspace
+        // declarations and walks upward for member packages.
+        const packageManager = detectPackageManager(cwd, {
+          exists: (p) => fs.existsSync(p),
+          readFile: (p) => {
+            try {
+              return fs.readFileSync(p, "utf8");
+            } catch {
+              return undefined;
+            }
+          },
+        });
         const commands: Array<{ command: string; args: string[] }> = [];
         if (installDependencies && this.needsInstall(cwd)) {
           commands.push({ command: packageManager, args: ["install"] });

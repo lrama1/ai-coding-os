@@ -1,5 +1,6 @@
 import * as React from "react";
 import { useVsCodeApi, useHostMessages } from "../useVsCodeApi";
+import { StepText } from "../components/StepText";
 import type { HostMessage, WebviewMessage, IndexStatus, CatalogAgentDefinition, CatalogAgentId, ContextProfile, FileCreation, DiffEntry, TaskGraph } from "../../../shared/types";
 
 interface HistoryEntry {
@@ -309,7 +310,7 @@ function HistoryItem({ entry, onOpenGraph }: { entry: HistoryEntry; onOpenGraph:
               <strong>Next steps</strong>
               <ul className="next-steps">
                 {entry.nextSteps.map((s, i) => (
-                  <li key={i}>{s}</li>
+                  <li key={i}><StepText text={s} /></li>
                 ))}
               </ul>
             </div>
@@ -414,11 +415,21 @@ function buildSummary(
   }
 
   if (developerNextStepsMatch) {
-    const steps = developerNextStepsMatch[1]
-      .split("\n")
-      .map((line) => line.replace(/^[-*]\s*/, "").trim())
-      .filter(Boolean);
-    nextSteps.push(...steps);
+    // Steps are "- " items whose continuation lines (fenced command blocks)
+    // are indented. Split on item starts, not on every newline — a naive
+    // line split would turn each command inside a fence into its own step.
+    const block = developerNextStepsMatch[1];
+    const items: string[] = [];
+    for (const line of block.split("\n")) {
+      if (/^[-*]\s/.test(line)) {
+        items.push(line.replace(/^[-*]\s*/, ""));
+      } else if (items.length > 0 && line.startsWith("  ")) {
+        items[items.length - 1] += "\n" + line.slice(2);
+      } else if (items.length > 0 && line.trim() !== "") {
+        items[items.length - 1] += "\n" + line;
+      }
+    }
+    nextSteps.push(...items.map((s) => s.trim()).filter(Boolean));
   }
 
   if (taskGraph && taskGraph.nodes.length > 0) {

@@ -220,6 +220,55 @@ export function parseBuildDiagnostics(
   return diagnostics;
 }
 
+/**
+ * A build failure that is about the ENVIRONMENT, not the code.
+ *
+ * "'vite' is not recognized", "command not found", or pnpm's "Local
+ * package.json exists, but node_modules missing" produce zero compiler
+ * diagnostics — so the repair loop used to conclude "no diagnostics could be
+ * read" and stop, when the actual remedy is one dependency install. These
+ * are detected separately so the loop can install instead of giving up.
+ */
+export function detectEnvironmentProblem(output: string): { kind: "missing-install"; detail: string } | undefined {
+  const text = stripAnsi(output);
+  const patterns: Array<[RegExp, (m: RegExpMatchArray) => string]> = [
+    [/'([^']+)' is not recognized as an internal or external command/, (m) => `'${m[1]}' is not on PATH — its package is probably not installed`],
+    [/(?:^|\n)[^\n]*?:\s*([\w./-]+): command not found/, (m) => `'${m[1]}' is not on PATH — its package is probably not installed`],
+    [/Local package\.json exists, but node_modules missing/i, () => "a workspace member has no node_modules — dependencies were not installed for it"],
+    [/Cannot find module '[^']+'[\s\S]{0,80}Require stack/, () => "a runtime module is missing — dependencies are probably not installed"],
+    [/ENOENT[^\n]*node_modules/, () => "node_modules is missing or incomplete"],
+  ];
+  for (const [re, describe] of patterns) {
+    const m = text.match(re);
+    if (m) return { kind: "missing-install", detail: describe(m) };
+  }
+  return undefined;
+}
+
+/**
+ * The directory of the workspace member whose script actually failed.
+ *
+ * `npm run build --workspaces` prints compiler paths relative to the FAILING
+ * PACKAGE, which may be two levels below the root (`packages/renderer`), and
+ * then names that package precisely:
+ *
+ *   npm error location d:\proj\packages\questionnaire-renderer
+ *
+ * Resolving diagnostics against this directory beats probing subdirectories:
+ * probing found `client/` but not `packages/renderer/`, so a build failure in
+ * a nested workspace produced a repair prompt that could read no files at all.
+ * The LAST location line wins — npm prints one per failed lifecycle hop and
+ * the innermost is printed last.
+ */
+export function parseNpmWorkspaceLocation(output: string): string | undefined {
+  let location: string | undefined;
+  for (const rawLine of stripAnsi(output).split(/\r?\n/)) {
+    const m = rawLine.match(/^\s*(?:npm|pnpm|yarn)\s+(?:error|ERR!)\s+location\s+(.+)$/i);
+    if (m) location = m[1].trim();
+  }
+  return location;
+}
+
 /** Distinct files named by a set of diagnostics, in first-seen order. */
 export function diagnosticFiles(diagnostics: CodeDiagnostic[]): string[] {
   const seen = new Set<string>();

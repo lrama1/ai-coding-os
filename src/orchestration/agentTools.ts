@@ -35,6 +35,10 @@ const MAX_FILE_CHARS = 60000;
 const MAX_LIST_ENTRIES = 400;
 const MAX_SEARCH_RESULTS = 25;
 const MAX_SNIPPET_CHARS = 400;
+const MAX_GREP_RESULTS = 50;
+const MAX_GREP_FILES_SCANNED = 2000;
+const MAX_GREP_FILE_BYTES = 512 * 1024;
+const MAX_GREP_LINE_CHARS = 240;
 
 export const AGENT_TOOLS: ToolDefinition[] = [
   {
@@ -92,6 +96,24 @@ export const AGENT_TOOLS: ToolDefinition[] = [
       required: ["name"],
     },
   },
+  {
+    name: "grep",
+    description:
+      "Exact-text or regex search across workspace files, like grep. Returns matching lines with file path and line number. Use this to find every occurrence of a literal string — and ALWAYS use it to confirm the exact current text of a line before writing a SEARCH block for it.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pattern: { type: "string", description: "Text to find. A literal string unless 'regex' is true." },
+        regex: { type: "boolean", description: "Treat 'pattern' as a JavaScript regular expression (default false)." },
+        path: {
+          type: "string",
+          description: "Directory or file to search, relative to the project root. Defaults to the whole project.",
+        },
+        limit: { type: "number", description: `Max matching lines (default 30, max ${MAX_GREP_RESULTS}).` },
+      },
+      required: ["pattern"],
+    },
+  },
 ];
 
 /** Resolve a model-supplied path against the project root. */
@@ -108,10 +130,41 @@ function displayPath(root: string | undefined, absolute: string): string {
   return rel && !rel.startsWith("..") ? rel.replace(/\\/g, "/") : absolute;
 }
 
-function clampLimit(raw: unknown, fallback: number): number {
+function clampLimit(raw: unknown, fallback: number, max = MAX_SEARCH_RESULTS): number {
   const n = typeof raw === "number" ? raw : Number(raw);
   if (!Number.isFinite(n) || n <= 0) return fallback;
-  return Math.min(Math.floor(n), MAX_SEARCH_RESULTS);
+  return Math.min(Math.floor(n), max);
+}
+
+/** Files not worth grepping: vendored trees and binary formats. */
+function isGreppable(filePath: string): boolean {
+  const p = filePath.replace(/\\/g, "/").toLowerCase();
+  if (/(^|\/)(node_modules|\.git|dist|out|build|coverage|\.next|target|__pycache__|\.venv|venv)(\/|$)/.test(p)) {
+    return false;
+  }
+  return !/\.(png|jpe?g|gif|webp|ico|svg|woff2?|ttf|eot|otf|mp[34]|wav|zip|gz|tar|7z|rar|pdf|exe|dll|so|dylib|wasm|sqlite|db|lock|min\.js|map)$/.test(
+    p
+  );
+}
+
+/**
+ * Turn the model's pattern into a matcher.
+ *
+ * Invalid regex falls back to a literal search rather than erroring: the
+ * commonest "regex" a model sends is a literal string with an unescaped
+ * bracket in it, and the literal reading is what it meant.
+ */
+function buildMatcher(pattern: string, regex: boolean): { test(line: string): boolean; kind: string } {
+  if (regex) {
+    try {
+      const re = new RegExp(pattern, "i");
+      return { test: (line) => re.test(line), kind: "regex" };
+    } catch {
+      // fall through to literal
+    }
+  }
+  const needle = pattern.toLowerCase();
+  return { test: (line) => line.toLowerCase().includes(needle), kind: "literal" };
 }
 
 /**
@@ -190,6 +243,66 @@ export function createToolExecutor(
           return `${hits.length} symbol(s) matching "${name}":\n${lines.join("\n")}`;
         }
 
+        case "grep": {
+          const pattern = typeof args.pattern === "string" ? args.pattern : "";
+          if (!pattern) return "Error: 'pattern' is required.";
+          const regex = args.regex === true;
+          const rawPath = typeof args.path === "string" && args.path.trim() ? args.path : ".";
+          const target = resolvePath(root, rawPath);
+          const limit = clampLimit(args.limit, 30, MAX_GREP_RESULTS);
+          onCall?.(call.name, `${pattern} in ${displayPath(root, target)}`);
+
+          const matcher = buildMatcher(pattern, regex);
+
+          // The target may be a single file; listFiles on a file path either
+          // throws or returns nothing, so try reading it directly first.
+          let files: string[];
+          try {
+            const single = await source.readFile(target);
+            files = [target];
+            void single;
+          } catch {
+            files = (await source.listFiles(target)).filter(isGreppable);
+          }
+
+          const matches: string[] = [];
+          let scanned = 0;
+          let hitFileCap = false;
+          for (const file of files) {
+            if (scanned >= MAX_GREP_FILES_SCANNED) {
+              hitFileCap = true;
+              break;
+            }
+            scanned++;
+            let content: string;
+            try {
+              content = await source.readFile(file);
+            } catch {
+              continue;
+            }
+            if (content.length > MAX_GREP_FILE_BYTES || content.includes("\u0000")) continue;
+            const lines = content.split(/\r?\n/);
+            for (let i = 0; i < lines.length; i++) {
+              if (!matcher.test(lines[i])) continue;
+              const text =
+                lines[i].length > MAX_GREP_LINE_CHARS ? lines[i].slice(0, MAX_GREP_LINE_CHARS) + "…" : lines[i];
+              matches.push(`${displayPath(root, file)}:${i + 1}: ${text.trim()}`);
+              if (matches.length >= limit) break;
+            }
+            if (matches.length >= limit) break;
+          }
+
+          if (matches.length === 0) {
+            return (
+              `No ${matcher.kind} matches for "${pattern}" under ${displayPath(root, target)}` +
+              (hitFileCap ? ` (search stopped after ${MAX_GREP_FILES_SCANNED} files — narrow the path)` : "") +
+              `. Check the spelling, or try search_code for a semantic match.`
+            );
+          }
+          const capped = matches.length >= limit ? `\n…stopped at ${limit} matches — narrow the pattern or path.` : "";
+          return `${matches.length} ${matcher.kind} match(es) for "${pattern}":\n${matches.join("\n")}${capped}`;
+        }
+
         default:
           return `Error: unknown tool "${call.name}". Available tools: ${AGENT_TOOLS.map((t) => t.name).join(", ")}.`;
       }
@@ -204,6 +317,7 @@ export const TOOL_USE_RULES = `## Investigating before you answer
 
 You can call tools to inspect the workspace. Use them:
 - Call read_file before editing any file whose current contents you have not been shown. A SEARCH block that does not byte-match the file is rejected.
+- Call grep to find every occurrence of a literal string or regex, and to confirm the exact current text of a line before you quote it in a SEARCH block. If your SEARCH text appears more than once in the file, include more surrounding lines until it is unique.
 - Call search_code or find_symbol to locate code instead of guessing at file paths.
 - Call list_files when you are unsure what exists.
 

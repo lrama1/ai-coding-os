@@ -2,6 +2,7 @@ import * as React from "react";
 import { ReactFlow, Background, Controls, MiniMap, Handle, type Node, type Edge, Position, MarkerType } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { useVsCodeApi, useHostMessages } from "../useVsCodeApi";
+import { StepText } from "../components/StepText";
 import type { HostMessage, TaskGraphNode, AgentMessage } from "../../../shared/types";
 
 /**
@@ -16,6 +17,7 @@ export function FlowGraphView() {
   const vscode = useVsCodeApi();
   const [nodes, setNodes] = React.useState<TaskGraphNode[]>([]);
   const [messages, setMessages] = React.useState<AgentMessage[]>([]);
+  const [setupSteps, setSetupSteps] = React.useState<string[]>([]);
   const [selectedNodeId, setSelectedNodeId] = React.useState<string | undefined>();
 
   React.useEffect(() => {
@@ -30,6 +32,7 @@ export function FlowGraphView() {
       case "flow-graph-state":
         setNodes(msg.snapshot.graph.nodes);
         setMessages(msg.snapshot.messages);
+        setSetupSteps(msg.snapshot.setupSteps ?? []);
         setSelectedNodeId(undefined);
         break;
       case "agent-message":
@@ -46,7 +49,7 @@ export function FlowGraphView() {
 
   return (
     <div style={{ width: "100%", height: "100vh", background: "var(--vscode-editor-background, #0d1117)" }}>
-      <WorkflowNextSteps nodes={nodes} />
+      <WorkflowNextSteps nodes={nodes} setupSteps={setupSteps} />
       {nodes.length === 0 && <FlowLoadingBanner />}
       <ReactFlow
         nodes={flowNodes}
@@ -247,7 +250,7 @@ function NodeInspector({ node, nodes, onClose }: { node: TaskGraphNode; nodes: T
       <div style={{ marginTop: 10 }}>
         <strong>Next steps</strong>
         <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>
-          {nodeNextSteps.map((step) => <li key={step} style={{ marginBottom: 3 }}>{step}</li>)}
+          {nodeNextSteps.map((step) => <li key={step} style={{ marginBottom: 3 }}><StepText text={step} /></li>)}
         </ul>
       </div>
       {typeof node.inputs?.prompt === "string" && (
@@ -279,8 +282,16 @@ function NodeInspector({ node, nodes, onClose }: { node: TaskGraphNode; nodes: T
 }
 
 /** Compact developer-facing workflow guidance in place of the debug overlay. */
-function WorkflowNextSteps({ nodes }: { nodes: TaskGraphNode[] }) {
-  const steps = getWorkflowNextSteps(nodes);
+function WorkflowNextSteps({ nodes, setupSteps }: { nodes: TaskGraphNode[]; setupSteps: string[] }) {
+  const flowComplete = nodes.length > 0 && nodes.every(
+    (node) => node.status === "done" || node.status === "failed" || node.status === "skipped"
+  );
+  const failed = nodes.some((node) => node.status === "failed");
+  // The host-derived setup steps (venv, installs, run commands) replace the
+  // generic guidance once the run completes successfully — that is the
+  // moment "how do I run this?" becomes the user's actual next step.
+  const showSetup = flowComplete && !failed && setupSteps.length > 0;
+  const steps = showSetup ? setupSteps : getWorkflowNextSteps(nodes);
   return (
     <aside
       style={{
@@ -288,7 +299,9 @@ function WorkflowNextSteps({ nodes }: { nodes: TaskGraphNode[] }) {
         top: 10,
         right: 10,
         zIndex: 20,
-        width: "min(320px, calc(100% - 20px))",
+        width: showSetup ? "min(420px, calc(100% - 20px))" : "min(320px, calc(100% - 20px))",
+        maxHeight: "70vh",
+        overflowY: "auto",
         background: "var(--vscode-editorWidget-background, #161b22)",
         border: "1px solid var(--vscode-panel-border, #30363d)",
         borderRadius: 4,
@@ -298,9 +311,13 @@ function WorkflowNextSteps({ nodes }: { nodes: TaskGraphNode[] }) {
         boxShadow: "0 4px 14px rgba(0,0,0,0.35)",
       }}
     >
-      <strong>Next steps</strong>
+      <strong>{showSetup ? "Next steps — run your project" : "Next steps"}</strong>
       <ul style={{ margin: "5px 0 0", paddingLeft: 17 }}>
-        {steps.map((step) => <li key={step} style={{ marginBottom: 3 }}>{step}</li>)}
+        {steps.map((step, i) => (
+          <li key={i} style={{ marginBottom: showSetup ? 8 : 3 }}>
+            <StepText text={step} />
+          </li>
+        ))}
       </ul>
     </aside>
   );
