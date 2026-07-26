@@ -53,13 +53,33 @@ export class ExecutionRunner {
    * Run tests for the project at `cwd`.
    * Uses the detected language adapter to build and parse the command.
    * Each command prompts the user for permission.
+   *
+   * A generated monorepo keeps its suites in the member packages, so this
+   * runs every member that has one and merges the results. Running only the
+   * first meant the test agent could write a full server integration suite,
+   * the verifier would report "tests passed" off the client's three cases,
+   * and the backend was never executed at all.
    */
   async runTests(
     cwd: string,
     opts?: { testFile?: string; testFilter?: string; timeoutMs?: number },
     runCommand?: (command: string, args: string[], cwd: string) => Promise<{ exitCode: number; stdout: string; stderr: string }>
   ): Promise<TestExecutionResult> {
-    const testRoot = this.resolveTestRoot(cwd);
+    // A named test file is a targeted request — do not fan out across packages.
+    const roots = opts?.testFile ? [this.resolveTestRoots(cwd)[0]] : this.resolveTestRoots(cwd);
+    const results: TestExecutionResult[] = [];
+    for (const root of roots) {
+      results.push(await this.runTestsIn(root, opts, runCommand));
+    }
+    return this.mergeTestResults(results, roots);
+  }
+
+  /** Run the suite of a single package. */
+  private async runTestsIn(
+    testRoot: string,
+    opts?: { testFile?: string; testFilter?: string; timeoutMs?: number },
+    runCommand?: (command: string, args: string[], cwd: string) => Promise<{ exitCode: number; stdout: string; stderr: string }>
+  ): Promise<TestExecutionResult> {
     const adapter = await this.detectAdapter(testRoot);
     if (!adapter) {
       return {
@@ -104,7 +124,7 @@ export class ExecutionRunner {
     };
 
     const { command, args } = adapter.buildTestCommand(testOpts);
-    this.audit.log("agent", `ExecutionRunner: running ${command} ${args.join(" ")}`, { cwd });
+    this.audit.log("agent", `ExecutionRunner: running ${command} ${args.join(" ")}`, { cwd: testRoot });
 
     if (!runCommand) {
       return {
@@ -124,7 +144,10 @@ export class ExecutionRunner {
     const start = Date.now();
     let result: { exitCode: number; stdout: string; stderr: string };
     try {
-      result = await runCommand(command, args, cwd);
+      // Run where the suite lives. Running from the original cwd happened to
+      // work for vitest, which scans downwards, and silently ran the wrong
+      // thing for every other runner.
+      result = await runCommand(command, args, testRoot);
     } catch (e: any) {
       return {
         status: "error",
@@ -146,9 +169,62 @@ export class ExecutionRunner {
       passed: parsed.passedTests,
       failed: parsed.failedTests,
       errorType: parsed.errorType,
+      cwd: testRoot,
     });
 
     return parsed;
+  }
+
+  /**
+   * Combine the suites of several packages into one result.
+   *
+   * A single failing package fails the whole run; the healing loop needs
+   * every stack trace, not just the first package's.
+   */
+  private mergeTestResults(results: TestExecutionResult[], roots: string[]): TestExecutionResult {
+    if (results.length <= 1) {
+      return results[0] ?? {
+        status: "skipped",
+        passedTests: 0,
+        failedTests: 0,
+        skippedTests: 0,
+        stdout: "",
+        stderr: "",
+        exitCode: 0,
+        stackTraces: [],
+        summary: "No test project was found — skipping test execution.",
+        durationMs: 0,
+      };
+    }
+
+    const passedTests = results.reduce((n, r) => n + r.passedTests, 0);
+    const failedTests = results.reduce((n, r) => n + r.failedTests, 0);
+    const skippedTests = results.reduce((n, r) => n + r.skippedTests, 0);
+    const status: TestExecutionResult["status"] = results.some((r) => r.status === "failed")
+      ? "failed"
+      : results.some((r) => r.status === "error")
+        ? "error"
+        : results.some((r) => r.status === "passed")
+          ? "passed"
+          : "skipped";
+
+    const label = (i: number) => `# ${path.basename(roots[i] ?? "package")}`;
+    const ran = results.filter((r) => r.status !== "skipped").length;
+
+    return {
+      status,
+      passedTests,
+      failedTests,
+      skippedTests,
+      stdout: results.map((r, i) => `${label(i)}\n${r.stdout}`).join("\n\n"),
+      stderr: results.map((r, i) => (r.stderr ? `${label(i)}\n${r.stderr}` : "")).filter(Boolean).join("\n\n"),
+      exitCode: results.find((r) => r.exitCode !== 0)?.exitCode ?? 0,
+      testCases: results.flatMap((r) => r.testCases ?? []),
+      stackTraces: results.flatMap((r) => r.stackTraces),
+      errorType: results.find((r) => r.errorType)?.errorType,
+      summary: `${passedTests} passed, ${failedTests} failed, ${skippedTests} skipped across ${ran} package(s)`,
+      durationMs: results.reduce((n, r) => n + r.durationMs, 0),
+    };
   }
 
   /**
@@ -274,19 +350,26 @@ export class ExecutionRunner {
    * Where to run tests from.
    *
    * A monorepo root usually carries only `workspaces` metadata; the test
-   * script and runner live in a member package. Checking the root alone
-   * reports "no test runner configured" and silently discards everything the
-   * test agent wrote.
+   * script and runner live in the member packages. Checking the root alone
+   * reported "no test runner configured" and silently discarded everything
+   * the test agent wrote — and stopping at the *first* member that had a
+   * suite meant a generated client/server pair only ever ran one of them.
    */
-  private resolveTestRoot(cwd: string): string {
-    if (this.hasRunnableTypeScriptTests(cwd)) return cwd;
-    for (const root of this.findProjectRoots(cwd)) {
-      if (root !== cwd && this.hasRunnableTypeScriptTests(root)) {
-        this.audit.log("agent", `ExecutionRunner: running tests from workspace member ${root}`);
-        return root;
-      }
-    }
-    return cwd;
+  private resolveTestRoots(cwd: string): string[] {
+    // A root with its own runner normally delegates to its members
+    // (`npm test --workspaces`); running both would double-count.
+    if (this.hasRunnableTypeScriptTests(cwd)) return [cwd];
+
+    const members = this.findProjectRoots(cwd).filter(
+      (root) => root !== cwd && this.hasRunnableTypeScriptTests(root)
+    );
+    if (members.length === 0) return [cwd];
+
+    this.audit.log(
+      "agent",
+      `ExecutionRunner: running tests from ${members.length} workspace member(s): ${members.join(", ")}`
+    );
+    return members;
   }
 
   private hasRunnableTypeScriptTests(cwd: string): boolean {

@@ -200,8 +200,15 @@ export class TypeScriptAdapter implements LanguageAdapter {
 
   /** Fallback: parse text output from any test runner. */
   private parseTextOutput(stdout: string, stderr: string, exitCode: number, durationMs: number): TestExecutionResult {
-    const passed = (stdout.match(/✓|passed|PASS/g) || []).length;
-    const failed = (stdout.match(/✗|failed|FAIL/g) || []).length;
+    // `node --test` / `tsx --test` print an exact tally. The word-count
+    // heuristic below cannot read it: node marks results with ✔/✖ rather
+    // than ✓/✗, and writes "pass 3" / "fail 1" rather than "passed"/"failed",
+    // so a whole suite scored 0 passed and 0 failed. A real failure then came
+    // back as status "error" with failedTests 0, which the verifier reads as
+    // "the test command is broken" and refuses to heal.
+    const tally = this.parseNodeTestSummary(stdout);
+    const passed = tally ? tally.passed : (stdout.match(/✓|passed|PASS/g) || []).length;
+    const failed = tally ? tally.failed : (stdout.match(/✗|failed|FAIL/g) || []).length;
     const stackTraces: StackTrace[] = [];
 
     // Extract stack traces from stderr/stdout
@@ -226,12 +233,25 @@ export class TypeScriptAdapter implements LanguageAdapter {
       stackTraces.push({ message, errorType, frames, raw });
     }
 
-    const status = exitCode === 0 ? "passed" : failed > 0 ? "failed" : "error";
+    // Without a real tally the counts come from counting words, and "0 failed"
+    // in a passing summary counts as a failure — hence the exit code is
+    // trusted first. With a tally the count is authoritative.
+    const status = tally
+      ? tally.failed > 0
+        ? "failed"
+        : exitCode === 0
+          ? "passed"
+          : "error"
+      : exitCode === 0
+        ? "passed"
+        : failed > 0
+          ? "failed"
+          : "error";
     return {
       status,
       passedTests: passed,
       failedTests: failed,
-      skippedTests: 0,
+      skippedTests: tally?.skipped ?? 0,
       stdout,
       stderr,
       exitCode,
@@ -240,6 +260,21 @@ export class TypeScriptAdapter implements LanguageAdapter {
       summary: `${passed} passed, ${failed} failed`,
       durationMs,
     };
+  }
+
+  /**
+   * Read the summary block `node --test` prints, in either its default form
+   * ("ℹ pass 3") or its TAP form ("# pass 3").
+   */
+  private parseNodeTestSummary(text: string): { passed: number; failed: number; skipped: number } | undefined {
+    const read = (label: string): number | undefined => {
+      const match = text.match(new RegExp(String.raw`^[ \t]*[\u2139#]?[ \t]*${label}[ \t]+(\d+)[ \t]*$`, "m"));
+      return match ? Number.parseInt(match[1], 10) : undefined;
+    };
+    const passed = read("pass");
+    const failed = read("fail");
+    if (passed === undefined || failed === undefined) return undefined;
+    return { passed, failed, skipped: read("skipped") ?? 0 };
   }
 
   /** Parse a stack trace string into a normalized StackTrace. */
