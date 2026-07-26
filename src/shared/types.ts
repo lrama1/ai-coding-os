@@ -176,6 +176,13 @@ export interface DiffEntry {
   before: string;
   after: string;
   approved: boolean;
+  /**
+   * The content is already on disk (the Scaffold agent writes immediately so
+   * later agents can read the project) and this entry exists only for review.
+   * Re-applying it at approval time would erase every repair the verifier and
+   * build-healing rounds made in between.
+   */
+  writtenToDisk?: boolean;
 }
 
 export interface AuditEntry {

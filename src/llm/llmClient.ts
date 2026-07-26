@@ -1,6 +1,14 @@
 import * as vscode from "vscode";
 import { ModelConfig } from "../shared/types";
 import { buildMaxTokensParams, buildTemperatureParams, clampMaxOutputTokens, usesResponsesApiForTools } from "./modelContracts";
+import {
+  CONTINUE_INSTRUCTION,
+  DEFAULT_MAX_CONTINUATIONS,
+  FinishReason,
+  isTruncated,
+  mergeContinuation,
+  normalizeFinishReason,
+} from "./continuation";
 import { ToolCall, ToolLoopOptions, ToolLoopResult } from "./toolTypes";
 
 /**
@@ -104,6 +112,12 @@ export class CopilotLlmClient implements LlmClient {
     return Promise.race([Promise.resolve(work), guard]).finally(() => clearTimeout(timer!)) as Promise<T>;
   }
 
+  /**
+   * NOTE: the VS Code LM API exposes no finish reason, so a response that
+   * hits the model's output cap is indistinguishable from a complete one.
+   * The truncation continuation implemented for the HTTP providers cannot be
+   * applied here. Use a direct API key for very large generations.
+   */
   async completeWithSystem(systemPrompt: string, userPrompt: string, opts: ModelConfig): Promise<string> {
     const model = await this.selectModel(opts);
 
@@ -230,6 +244,44 @@ abstract class HttpLlmClient implements LlmClient {
     return !!this.apiKey;
   }
 
+  protected maxContinuations(): number {
+    const configured = vscode.workspace
+      .getConfiguration("aiCodingOS.defaults")
+      .get<number>("maxContinuations", DEFAULT_MAX_CONTINUATIONS);
+    return Math.max(0, Math.min(configured, 10));
+  }
+
+  /**
+   * Issue `send`, and if the model stopped because it ran out of output
+   * budget, ask it to continue until the answer is whole.
+   *
+   * `send` receives the text accumulated so far (undefined on the first
+   * call) so each provider can echo it back in its own message format.
+   */
+  protected async runWithContinuation(
+    label: string,
+    send: (accumulated: string | undefined) => Promise<{ text: string; finishReason: FinishReason }>
+  ): Promise<string> {
+    const budget = this.maxContinuations();
+    let accumulated = "";
+    for (let attempt = 0; ; attempt++) {
+      const { text, finishReason } = await send(attempt === 0 ? undefined : accumulated);
+      // A continuation that returns nothing has nothing left to give;
+      // looping again would only burn tokens.
+      if (attempt > 0 && text.trim() === "") return accumulated;
+      accumulated = attempt === 0 ? text : mergeContinuation(accumulated, text);
+
+      if (!isTruncated(finishReason)) return accumulated;
+      if (attempt >= budget) {
+        console.warn(
+          `[ai-coding-os] ${label} was still truncated after ${budget} continuation(s); the output is incomplete.`
+        );
+        return accumulated;
+      }
+      console.warn(`[ai-coding-os] ${label} hit the output token limit; requesting continuation ${attempt + 1}.`);
+    }
+  }
+
   /**
    * Tool loop for OpenAI-compatible `/chat/completions` endpoints.
    * Shared by the OpenAI and OpenRouter clients.
@@ -255,6 +307,11 @@ abstract class HttpLlmClient implements LlmClient {
 
     let toolCalls = 0;
     let lastText = "";
+    // Answer text accumulated across continuation rounds, and how many of
+    // those rounds we have spent on the current answer.
+    let pending = "";
+    let continuations = 0;
+    const continuationBudget = this.maxContinuations();
 
     for (let turn = 1; turn <= loop.maxTurns; turn++) {
       const isFinalTurn = turn === loop.maxTurns;
@@ -294,9 +351,24 @@ abstract class HttpLlmClient implements LlmClient {
       loop.onTurn?.({ turn, text, calls });
       if (text) lastText = text;
 
-      if (calls.length === 0) return { text, turns: turn, toolCalls, exhausted: false };
+      if (calls.length === 0) {
+        pending = pending ? mergeContinuation(pending, text) : text;
+        const truncated = isTruncated(normalizeFinishReason(json.choices?.[0]?.finish_reason));
+        // A truncated answer is worse than an error: the caller parses it as
+        // if whole and silently loses the tail. Ask for the rest.
+        if (truncated && text.trim() !== "" && continuations < continuationBudget && !isFinalTurn) {
+          continuations++;
+          messages.push(message);
+          messages.push({ role: "user", content: CONTINUE_INSTRUCTION });
+          continue;
+        }
+        return { text: pending, turns: turn, toolCalls, exhausted: false };
+      }
 
       toolCalls += calls.length;
+      // Tool calls mean a fresh answer is still to come.
+      pending = "";
+      continuations = 0;
       const results = await runCalls(calls, loop);
       messages.push(message);
       for (const r of results) {
@@ -327,11 +399,15 @@ export class OpenAiLlmClient extends HttpLlmClient {
 
   async completeWithSystem(systemPrompt: string, userPrompt: string, opts: ModelConfig): Promise<string> {
     this.ensureKey();
-    const { signal, clear } = this.timeoutSignal();
-    try {
-      const messages: Array<{ role: string; content: string }> = [];
-      if (systemPrompt) messages.push({ role: "system", content: systemPrompt });
-      messages.push({ role: "user", content: userPrompt });
+    const base: Array<{ role: string; content: string }> = [];
+    if (systemPrompt) base.push({ role: "system", content: systemPrompt });
+    base.push({ role: "user", content: userPrompt });
+
+    return this.runWithContinuation("OpenAI request", async (accumulated) => {
+      const messages =
+        accumulated === undefined
+          ? base
+          : [...base, { role: "assistant", content: accumulated }, { role: "user", content: CONTINUE_INSTRUCTION }];
       // Build request body using the model's API contract.
       // GPT-5.6 reasoning models use max_completion_tokens instead of
       // max_tokens, and don't support temperature.
@@ -341,21 +417,27 @@ export class OpenAiLlmClient extends HttpLlmClient {
         ...buildTemperatureParams("openai", opts.modelId, opts.temperature),
         messages,
       };
-      const res = await fetch("https://api.openai.com/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${this.apiKey}`,
-        },
-        body: JSON.stringify(body),
-        signal,
-      });
-      if (!res.ok) throw new Error(`OpenAI error ${res.status}: ${await res.text()}`);
-      const json: any = await res.json();
-      return json.choices?.[0]?.message?.content ?? "";
-    } finally {
-      clear();
-    }
+      const { signal, clear } = this.timeoutSignal();
+      try {
+        const res = await fetch("https://api.openai.com/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${this.apiKey}`,
+          },
+          body: JSON.stringify(body),
+          signal,
+        });
+        if (!res.ok) throw new Error(`OpenAI error ${res.status}: ${await res.text()}`);
+        const json: any = await res.json();
+        return {
+          text: json.choices?.[0]?.message?.content ?? "",
+          finishReason: normalizeFinishReason(json.choices?.[0]?.finish_reason),
+        };
+      } finally {
+        clear();
+      }
+    });
   }
 
   async completeWithTools(
@@ -408,6 +490,9 @@ export class OpenAiLlmClient extends HttpLlmClient {
     const input: any[] = [{ role: "user", content: userPrompt }];
     let toolCalls = 0;
     let lastText = "";
+    let pending = "";
+    let continuations = 0;
+    const continuationBudget = this.maxContinuations();
 
     for (let turn = 1; turn <= loop.maxTurns; turn++) {
       const isFinalTurn = turn === loop.maxTurns;
@@ -456,9 +541,23 @@ export class OpenAiLlmClient extends HttpLlmClient {
       loop.onTurn?.({ turn, text, calls });
       if (text) lastText = text;
 
-      if (calls.length === 0) return { text, turns: turn, toolCalls, exhausted: false };
+      if (calls.length === 0) {
+        pending = pending ? mergeContinuation(pending, text) : text;
+        // The Responses API reports truncation as an incomplete status
+        // rather than a finish_reason on the message.
+        const truncated = isTruncated(normalizeFinishReason(json.incomplete_details?.reason));
+        if (truncated && text.trim() !== "" && continuations < continuationBudget && !isFinalTurn) {
+          continuations++;
+          input.push(...output);
+          input.push({ role: "user", content: CONTINUE_INSTRUCTION });
+          continue;
+        }
+        return { text: pending, turns: turn, toolCalls, exhausted: false };
+      }
 
       toolCalls += calls.length;
+      pending = "";
+      continuations = 0;
       const results = await runCalls(calls, loop);
       input.push(...output);
       for (const r of results) {
@@ -477,33 +576,47 @@ export class AnthropicLlmClient extends HttpLlmClient {
 
   async completeWithSystem(systemPrompt: string, userPrompt: string, opts: ModelConfig): Promise<string> {
     this.ensureKey();
-    const { signal, clear } = this.timeoutSignal();
-    try {
+    const base: any[] = [{ role: "user", content: userPrompt }];
+
+    return this.runWithContinuation("Anthropic request", async (accumulated) => {
+      const messages =
+        accumulated === undefined
+          ? base
+          : [...base, { role: "assistant", content: accumulated }, { role: "user", content: CONTINUE_INSTRUCTION }];
       // Build request body using the model's API contract.
       // Anthropic uses max_tokens (required) and supports temperature.
       const body: any = {
         model: opts.modelId,
         ...buildMaxTokensParams("anthropic", opts.modelId, opts.maxTokens),
         ...buildTemperatureParams("anthropic", opts.modelId, opts.temperature),
-        messages: [{ role: "user", content: userPrompt }],
+        messages,
       };
       if (systemPrompt) body.system = systemPrompt;
-      const res = await fetch("https://api.anthropic.com/v1/messages", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-api-key": this.apiKey!,
-          "anthropic-version": "2023-06-01",
-        },
-        body: JSON.stringify(body),
-        signal,
-      });
-      if (!res.ok) throw new Error(`Anthropic error ${res.status}: ${await res.text()}`);
-      const json: any = await res.json();
-      return json.content?.[0]?.text ?? "";
-    } finally {
-      clear();
-    }
+      const { signal, clear } = this.timeoutSignal();
+      try {
+        const res = await fetch("https://api.anthropic.com/v1/messages", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-api-key": this.apiKey!,
+            "anthropic-version": "2023-06-01",
+          },
+          body: JSON.stringify(body),
+          signal,
+        });
+        if (!res.ok) throw new Error(`Anthropic error ${res.status}: ${await res.text()}`);
+        const json: any = await res.json();
+        // Anthropic returns an array of content blocks; concatenate every
+        // text block rather than trusting the first to be the whole answer.
+        const text = (Array.isArray(json.content) ? json.content : [])
+          .filter((b: any) => b?.type === "text")
+          .map((b: any) => b.text ?? "")
+          .join("");
+        return { text, finishReason: normalizeFinishReason(json.stop_reason) };
+      } finally {
+        clear();
+      }
+    });
   }
 
   async completeWithTools(
@@ -522,6 +635,9 @@ export class AnthropicLlmClient extends HttpLlmClient {
 
     let toolCalls = 0;
     let lastText = "";
+    let pending = "";
+    let continuations = 0;
+    const continuationBudget = this.maxContinuations();
 
     for (let turn = 1; turn <= loop.maxTurns; turn++) {
       const isFinalTurn = turn === loop.maxTurns;
@@ -566,9 +682,21 @@ export class AnthropicLlmClient extends HttpLlmClient {
       loop.onTurn?.({ turn, text, calls });
       if (text) lastText = text;
 
-      if (calls.length === 0) return { text, turns: turn, toolCalls, exhausted: false };
+      if (calls.length === 0) {
+        pending = pending ? mergeContinuation(pending, text) : text;
+        const truncated = isTruncated(normalizeFinishReason(json.stop_reason));
+        if (truncated && text.trim() !== "" && continuations < continuationBudget && !isFinalTurn) {
+          continuations++;
+          messages.push({ role: "assistant", content: blocks });
+          messages.push({ role: "user", content: CONTINUE_INSTRUCTION });
+          continue;
+        }
+        return { text: pending, turns: turn, toolCalls, exhausted: false };
+      }
 
       toolCalls += calls.length;
+      pending = "";
+      continuations = 0;
       const results = await runCalls(calls, loop);
       messages.push({ role: "assistant", content: blocks });
       messages.push({
@@ -592,11 +720,15 @@ export class OpenRouterLlmClient extends HttpLlmClient {
 
   async completeWithSystem(systemPrompt: string, userPrompt: string, opts: ModelConfig): Promise<string> {
     this.ensureKey();
-    const { signal, clear } = this.timeoutSignal();
-    try {
-      const messages: Array<{ role: string; content: string }> = [];
-      if (systemPrompt) messages.push({ role: "system", content: systemPrompt });
-      messages.push({ role: "user", content: userPrompt });
+    const base: Array<{ role: string; content: string }> = [];
+    if (systemPrompt) base.push({ role: "system", content: systemPrompt });
+    base.push({ role: "user", content: userPrompt });
+
+    return this.runWithContinuation("OpenRouter request", async (accumulated) => {
+      const messages =
+        accumulated === undefined
+          ? base
+          : [...base, { role: "assistant", content: accumulated }, { role: "user", content: CONTINUE_INSTRUCTION }];
       // Build request body using the model's API contract.
       // OpenRouter accepts max_tokens for all models (it handles translation),
       // but we still clamp to the underlying model's limit.
@@ -606,21 +738,30 @@ export class OpenRouterLlmClient extends HttpLlmClient {
         ...buildTemperatureParams("openrouter", opts.modelId, opts.temperature),
         messages,
       };
-      const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${this.apiKey}`,
-        },
-        body: JSON.stringify(body),
-        signal,
-      });
-      if (!res.ok) throw new Error(`OpenRouter error ${res.status}: ${await res.text()}`);
-      const json: any = await res.json();
-      return json.choices?.[0]?.message?.content ?? "";
-    } finally {
-      clear();
-    }
+      const { signal, clear } = this.timeoutSignal();
+      try {
+        const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${this.apiKey}`,
+          },
+          body: JSON.stringify(body),
+          signal,
+        });
+        if (!res.ok) throw new Error(`OpenRouter error ${res.status}: ${await res.text()}`);
+        const json: any = await res.json();
+        const choice = json.choices?.[0] ?? {};
+        return {
+          text: choice.message?.content ?? "",
+          // OpenRouter passes the upstream reason through as finish_reason,
+          // but also exposes the provider's own value as native_finish_reason.
+          finishReason: normalizeFinishReason(choice.finish_reason ?? choice.native_finish_reason),
+        };
+      } finally {
+        clear();
+      }
+    });
   }
 
   async completeWithTools(

@@ -1,8 +1,19 @@
 import * as vscode from "vscode";
 import { Agent, AgentRunContext, AgentRunResult } from "../agent";
 import { FileCreation } from "../../shared/types";
-import { SCAFFOLD_SYSTEM } from "../prompts";
+import { SCAFFOLD_FILE_SYSTEM, SCAFFOLD_PLAN_SYSTEM, SCAFFOLD_SYSTEM } from "../prompts";
 import { parseEditBlocks, toFileCreations } from "../editBlocks";
+import {
+  FilePromptOptions,
+  GeneratedFile,
+  PlannedFile,
+  ScaffoldPlan,
+  buildFilePrompt,
+  orderPlanIntoLayers,
+  parseScaffoldPlan,
+  pickGeneratedFile,
+  validateGeneratedContent,
+} from "../scaffoldPlan";
 
 /**
  * ScaffoldAgent — creates new projects, files, and directory structures.
@@ -75,9 +86,27 @@ export class ScaffoldAgent extends Agent {
       : "";
 
     const userPrompt = `${peerMessages}${contextSummary}${locationHint}\n\n---\n\nTask:\n${ctx.prompt}\n\nEmit each file as a SEARCH/REPLACE block with an empty SEARCH section.`;
-    const text = await this.complete(ctx, SCAFFOLD_SYSTEM, userPrompt);
-    const files = this.parseFileCreations(text, ctx.audit);
 
+    // Preferred path: plan the manifest, then write one file per call.
+    const perFile = await this.runPerFileScaffold(ctx, `${peerMessages}${contextSummary}${locationHint}`);
+    if (perFile) return this.finish(ctx, perFile.text, perFile.files);
+
+    // Scaffold does not use tools — the target folder is empty, so there is
+    // nothing to read — but it still benefits from a format retry, since a
+    // whole project is lost when the response comes back unparseable.
+    const { text, parsed: files } = await this.completeExpectingEdits(
+      ctx,
+      SCAFFOLD_SYSTEM,
+      userPrompt,
+      (t) => this.parseFileCreations(t, ctx.audit),
+      { useTools: false }
+    );
+
+    return this.finish(ctx, text, files);
+  }
+
+  /** Broadcast the plan and return the result. */
+  private finish(ctx: AgentRunContext, text: string, files: FileCreation[]): AgentRunResult {
     // Broadcast the plan so teammates (Test, Style) can react
     if (files.length > 0) {
       this.broadcast(ctx, "decision", `Scaffold planned ${files.length} file(s): ${files.map((f) => f.path).join(", ")}`);
@@ -87,6 +116,203 @@ export class ScaffoldAgent extends Agent {
 
     ctx.audit.log("agent", `Scaffold produced ${files.length} file creations`);
     return { text, files };
+  }
+
+  /**
+   * Plan the file manifest, then generate each file in its own call.
+   *
+   * Generating a whole project in one completion is the worst shape available
+   * for the job: quality decays across a long answer, it is the request most
+   * likely to hit the output cap, and one dropped marker loses every file
+   * after it. One call per file keeps each response short, lets a file be
+   * retried on its own, and — because the manifest is settled first — lets
+   * each file be written against the real content of what it imports.
+   *
+   * Returns undefined when the manifest could not be produced, so the
+   * single-shot path stays as a fallback rather than the run failing.
+   */
+  private async runPerFileScaffold(
+    ctx: AgentRunContext,
+    preamble: string
+  ): Promise<{ text: string; files: FileCreation[] } | undefined> {
+    const cfg = vscode.workspace.getConfiguration("aiCodingOS.scaffold");
+    if (!cfg.get<boolean>("perFileGeneration", true)) return undefined;
+
+    const maxFiles = Math.max(1, Math.min(cfg.get<number>("maxFiles", 60), 200));
+    const concurrency = Math.max(1, Math.min(cfg.get<number>("concurrency", 3), 8));
+    const budgetTokens = Math.max(
+      2000,
+      vscode.workspace.getConfiguration("aiCodingOS.context").get<number>("maxTokens", 48000) / 4
+    );
+
+    ctx.onProgress?.("planning", "Planning the file manifest…");
+    let plan: ScaffoldPlan;
+    try {
+      const planText = await this.complete(
+        ctx,
+        SCAFFOLD_PLAN_SYSTEM,
+        `${preamble}\n\n---\n\nTask:\n${ctx.prompt}\n\nReply with the JSON manifest only.`
+      );
+      plan = parseScaffoldPlan(planText, { maxFiles });
+    } catch (e: any) {
+      ctx.audit.log("agent", `Scaffold: planning pass failed (${e?.message ?? e}); falling back to single-shot`);
+      return undefined;
+    }
+
+    // One file is not worth a second round-trip, and an empty manifest means
+    // the planner did not answer in the expected shape.
+    if (plan.files.length < 2) {
+      ctx.audit.log(
+        "agent",
+        `Scaffold: manifest had ${plan.files.length} file(s); using single-shot generation`
+      );
+      return undefined;
+    }
+
+    const layers = orderPlanIntoLayers(plan.files);
+    if (plan.droppedFiles) {
+      // Planners list config first and application code last, so the cap
+      // removes the files that make the project work rather than the
+      // optional ones. Say so instead of shipping a placeholder app.
+      const warning =
+        `Scaffold: the planner listed ${plan.files.length + plan.droppedFiles} file(s) but ` +
+        `aiCodingOS.scaffold.maxFiles is ${maxFiles} — ${plan.droppedFiles} file(s) at the end of the ` +
+        `manifest were dropped. Raise that setting if the generated project looks incomplete.`;
+      ctx.audit.log("agent", warning);
+      ctx.onProgress?.("planning", `Manifest truncated — ${plan.droppedFiles} planned file(s) dropped`);
+    }
+    ctx.audit.log(
+      "agent",
+      `Scaffold: manifest of ${plan.files.length} file(s) in ${layers.length} dependency layer(s): ` +
+        plan.files.map((f) => f.path).join(", ")
+    );
+
+    const generated: GeneratedFile[] = [];
+    const failed: string[] = [];
+    let done = 0;
+
+    for (const layer of layers) {
+      await this.forEachConcurrent(layer, concurrency, async (target) => {
+        ctx.onProgress?.("executing", `Writing ${target.path} (${++done}/${plan.files.length})…`);
+        const content = await this.generateOneFile(ctx, {
+          request: ctx.prompt,
+          plan: plan.files,
+          target,
+          // Deliberately the live list, not a snapshot taken when the layer
+          // started. Planners under-declare dependencies, so same-layer files
+          // often do reference each other; showing a file whatever has
+          // finished so far costs nothing and removes a whole class of
+          // guessed-at imports.
+          generated: [...generated],
+          budgetTokens,
+          preamble,
+        });
+        if (content === undefined) {
+          failed.push(target.path);
+          return;
+        }
+        generated.push({ path: target.path, content });
+      });
+    }
+
+    if (generated.length === 0) {
+      ctx.audit.log("agent", "Scaffold: per-file generation produced nothing; falling back to single-shot");
+      return undefined;
+    }
+
+    const summary = [
+      `Planned ${plan.files.length} file(s) and wrote ${generated.length}.`,
+      failed.length > 0 ? `Could not write: ${failed.join(", ")}.` : "",
+      plan.notes ?? "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    ctx.audit.log(
+      "agent",
+      `Scaffold: per-file generation wrote ${generated.length}/${plan.files.length} file(s)` +
+        (failed.length > 0 ? `, ${failed.length} failed` : "")
+    );
+
+    return {
+      text: summary,
+      files: generated.map((g) => ({ path: g.path, content: g.content, overwrite: false })),
+    };
+  }
+
+  /**
+   * Generate one file, retrying once if the answer is unusable.
+   *
+   * Returns the file's content, or undefined when it could not be written.
+   * Never returns content taken from a different file: writing the wrong
+   * body under the right name produces failures far from their cause, such
+   * as npm reporting EJSONPARSE on a package.json full of TypeScript.
+   */
+  private async generateOneFile(
+    ctx: AgentRunContext,
+    opts: FilePromptOptions & { target: PlannedFile }
+  ): Promise<string | undefined> {
+    const basePrompt = buildFilePrompt(opts);
+    let correction = "";
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let parsed: FileCreation[];
+      try {
+        const res = await this.completeExpectingEdits(
+          ctx,
+          SCAFFOLD_FILE_SYSTEM,
+          correction ? `${basePrompt}\n\n---\n\n${correction}` : basePrompt,
+          (t) => toFileCreations(parseEditBlocks(t)),
+          { useTools: false }
+        );
+        parsed = res.parsed;
+      } catch (e: any) {
+        // One bad file must not cost the rest of the project.
+        ctx.audit.log("agent", `Scaffold: ${opts.target.path} failed (${e?.message ?? e})`);
+        return undefined;
+      }
+
+      const match = pickGeneratedFile(parsed, opts.target.path);
+      if (!match) {
+        const got = parsed.map((f) => f.path).join(", ") || "nothing";
+        ctx.audit.log(
+          "agent",
+          `Scaffold: expected ${opts.target.path} but the answer contained ${got}`
+        );
+        correction =
+          `Your previous answer did not contain ${opts.target.path}. It contained: ${got}.\n` +
+          `Write ${opts.target.path} now, as a single SEARCH/REPLACE block with an empty ` +
+          `SEARCH section and exactly this header line:\nFILE: ${opts.target.path}`;
+        continue;
+      }
+
+      const problem = validateGeneratedContent(opts.target.path, match.content);
+      if (!problem) return match.content;
+
+      ctx.audit.log("agent", `Scaffold: ${opts.target.path} rejected — ${problem}`);
+      correction =
+        `Your previous answer for ${opts.target.path} was rejected: ${problem}.\n` +
+        `Write the correct contents for ${opts.target.path} as a single SEARCH/REPLACE block.`;
+    }
+
+    ctx.audit.log("agent", `Scaffold: giving up on ${opts.target.path} after 2 attempts`);
+    return undefined;
+  }
+
+  /** Run a bounded number of tasks at a time. */
+  private async forEachConcurrent<T>(
+    items: T[],
+    limit: number,
+    task: (item: T) => Promise<void>
+  ): Promise<void> {
+    let next = 0;
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (next < items.length) {
+        const item = items[next++];
+        await task(item);
+      }
+    });
+    await Promise.all(workers);
   }
 
   /**

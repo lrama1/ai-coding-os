@@ -13,8 +13,9 @@ export class StyleAgent extends Agent {
     ctx.onProgress?.("executing", "Style agent reviewing…");
     const fileContext = await this.gatherRelevantContext(ctx);
     const userPrompt = `${fileContext}\n\n---\n\nTask:\n${ctx.prompt}\n\nProduce the SEARCH/REPLACE blocks.`;
-    const text = await this.completeWithTools(ctx, STYLE_SYSTEM, userPrompt);
-    const diffs = this.parseDiffs(text);
+    const { text, parsed: diffs } = await this.completeExpectingEdits(ctx, STYLE_SYSTEM, userPrompt, (t) =>
+      this.parseDiffs(t)
+    );
     ctx.audit.log("agent", `Style agent produced ${diffs.length} diffs`);
     return { text, diffs };
   }

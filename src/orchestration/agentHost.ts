@@ -14,6 +14,9 @@ import { ToolRouter } from "./toolRouter";
 import { AgentMessageBus } from "./agentMessageBus";
 import { PermissionStore } from "./permissionStore";
 import { Agent, AgentRunContext, AgentRunResult, ConversationTurn } from "./agent";
+import { buildRecoveryGuidance } from "./recoveryGuidance";
+import { collectDiagnostics } from "../execution/diagnosticsCollector";
+import { buildDiagnosticsReport, buildRepairPrompt } from "../execution/diagnosticsReport";
 import { ArchitectAgent } from "./agents/architectAgent";
 import { RefactorAgent } from "./agents/refactorAgent";
 import { TestAgent } from "./agents/testAgent";
@@ -291,6 +294,20 @@ export class AgentHost implements vscode.Disposable {
       verifierNode.logs.push("resumed after diff approval");
       this.nodeUpdateEmitter.fire({ runId: continuation.runId, node: verifierNode });
     }
+
+    // Cheapest possible verification first: the language servers already
+    // know whether the applied edits compile. Ask them before spending a
+    // model call or asking the user to approve running commands.
+    const diagnosticsRemediation = await this.proposeDiagnosticsRemediation(continuation, onProgress);
+    if (diagnosticsRemediation) {
+      if (verifierNode) {
+        verifierNode.status = "failed";
+        verifierNode.logs.push("compiler errors found in the applied changes");
+        this.nodeUpdateEmitter.fire({ runId: continuation.runId, node: verifierNode });
+      }
+      return diagnosticsRemediation;
+    }
+
     try {
       const verification = await this.runSingleAgent("verifier", {
         prompt: `The user approved and applied changes for this request. Resume the task by verifying the actual project state, running applicable tests/build checks, and reporting the result.\n\nOriginal request:\n${continuation.prompt}`,
@@ -306,9 +323,7 @@ export class AgentHost implements vscode.Disposable {
         verifierNode.logs.push("post-approval verification completed");
         this.nodeUpdateEmitter.fire({ runId: continuation.runId, node: verifierNode });
       }
-      const appliedOriginal = continuation.originalResult
-        .replace(/## Proposed changes \((\d+) files — awaiting approval\)/, "## Applied changes ($1 files — written to disk)")
-        .replace("Approve or reject the proposed changes in the VS Code confirmation dialog.", "Changes were approved and applied; use the commands below to continue with the project.");
+      const appliedOriginal = this.markOriginalResultApplied(continuation.originalResult);
       return {
         result: `${appliedOriginal}\n\n---\n\n## Post-approval continuation\n${verification.result}`,
         diffs: continuation.diffs?.map((diff) => ({ ...diff, approved: true })),
@@ -323,6 +338,132 @@ export class AgentHost implements vscode.Disposable {
       }
       return this.proposeRuntimeRemediation(continuation, String(error?.message ?? error), onProgress);
     }
+  }
+
+  /**
+   * Check whether the applied edits compile, and if not, ask an engineer to
+   * fix them. Returns undefined when the code is clean (or when diagnostics
+   * are unavailable), in which case the caller proceeds to normal verification.
+   *
+   * The fix is *proposed*, not applied: it goes back through the same approval
+   * gate as any other change, matching `proposeRuntimeRemediation`.
+   */
+  private async proposeDiagnosticsRemediation(
+    continuation: PendingApprovalContinuation,
+    onProgress?: (phase: string, message: string) => void
+  ): Promise<{ result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph } | undefined> {
+    const cfg = vscode.workspace.getConfiguration("aiCodingOS.diagnostics");
+    if (!cfg.get<boolean>("repairAfterApply", true)) return undefined;
+
+    const touched = this.touchedFilePaths(continuation);
+    if (touched.length === 0) return undefined;
+
+    let report;
+    try {
+      onProgress?.("diagnostics", "Checking the applied changes for compiler errors…");
+      const diagnostics = await collectDiagnostics(touched, {
+        timeoutMs: Math.max(1000, cfg.get<number>("waitMs", 8000)),
+      });
+      report = buildDiagnosticsReport(diagnostics);
+    } catch (e: any) {
+      // Diagnostics are an enhancement; never fail a run over them.
+      this.audit.log("agent", `Diagnostics collection failed: ${e?.message ?? e}`);
+      return undefined;
+    }
+
+    if (report.missingDependencies.length > 0) {
+      this.audit.log(
+        "agent",
+        `Diagnostics: ignoring unresolved imports for uninstalled packages: ${report.missingDependencies.join(", ")}`
+      );
+    }
+    if (report.totalErrors === 0) {
+      this.audit.log("agent", `Diagnostics: ${touched.length} touched file(s) compile cleanly`);
+      return undefined;
+    }
+
+    this.audit.log("agent", `Diagnostics: ${report.totalErrors} error(s) in the applied changes; requesting a repair pass`);
+    onProgress?.("remediating", `${report.totalErrors} compiler error(s) found; asking a Software Engineer to fix them…`);
+
+    const stamp = Date.now();
+    const remediationInstance: AgentInstance = {
+      instanceId: `diagnostics-remediation-${stamp}`,
+      workerId: "refactor",
+      roleId: "software-engineer",
+      nodeId: `diagnostics-remediation-${stamp}`,
+      displayName: "Compiler Error Remediation Engineer",
+      domain: "integration",
+      readScopes: ["**"],
+      writeScopes: ["**"],
+    };
+
+    let remediation;
+    try {
+      remediation = await this.runSingleAgent("refactor", {
+        prompt: buildRepairPrompt(report, continuation.prompt),
+        targetDir: continuation.targetDir,
+        roleId: "software-engineer",
+        conversationHistory: continuation.conversationHistory,
+        onProgress,
+        instance: remediationInstance,
+      });
+    } catch (e: any) {
+      // A failed repair pass must not discard the changes the user approved.
+      this.audit.log("agent", `Diagnostics repair pass failed: ${e?.message ?? e}`);
+      return undefined;
+    }
+
+    const remediationDiffs = remediation.diffs ?? [];
+    if (remediationDiffs.length === 0) {
+      this.audit.log("agent", "Diagnostics repair pass proposed no changes; continuing to runtime verification");
+      return undefined;
+    }
+
+    const appliedOriginal = this.markOriginalResultApplied(continuation.originalResult);
+    const result = `${appliedOriginal}\n\n---\n\n${report.text}\n\n## Proposed fixes (${remediationDiffs.length} file${
+      remediationDiffs.length === 1 ? "" : "s"
+    } — awaiting approval)\nA Software Engineer proposed a focused fix for the errors above. Approve it to resume verification.`;
+
+    this.pendingApprovalContinuation = {
+      runId: continuation.runId,
+      prompt: continuation.prompt,
+      targetDir: continuation.targetDir,
+      conversationHistory: continuation.conversationHistory,
+      originalResult: result,
+      diffs: remediationDiffs,
+      files: remediation.files,
+      taskGraph: continuation.taskGraph,
+    };
+
+    return {
+      result,
+      diffs: remediationDiffs,
+      files: remediation.files,
+      taskGraph: continuation.taskGraph,
+    };
+  }
+
+  /** Absolute paths of every file the approved changes wrote to. */
+  private touchedFilePaths(continuation: PendingApprovalContinuation): string[] {
+    const root = continuation.targetDir ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const raw = [
+      ...(continuation.diffs ?? []).map((d) => d.filePath),
+      ...(continuation.files ?? []).map((f) => f.path),
+    ];
+    const resolved = raw
+      .filter(Boolean)
+      .map((p) => (path.isAbsolute(p) ? p : root ? path.join(root, p) : undefined))
+      .filter((p): p is string => !!p);
+    return [...new Set(resolved)];
+  }
+
+  private markOriginalResultApplied(originalResult: string): string {
+    return originalResult
+      .replace(/## Proposed changes \((\d+) files — awaiting approval\)/, "## Applied changes ($1 files — written to disk)")
+      .replace(
+        "Approve or reject the proposed changes in the VS Code confirmation dialog.",
+        "Changes were approved and applied; use the commands below to continue with the project."
+      );
   }
 
   /**
@@ -357,9 +498,7 @@ export class AgentHost implements vscode.Disposable {
     if (remediationDiffs.length === 0) {
       throw new Error(`Runtime verification failed and the remediation worker proposed no changes.\n${failure}`);
     }
-    const appliedOriginal = continuation.originalResult
-      .replace(/## Proposed changes \((\d+) files — awaiting approval\)/, "## Applied changes ($1 files — written to disk)")
-      .replace("Approve or reject the proposed changes in the VS Code confirmation dialog.", "Changes were approved and applied; use the commands below to continue with the project.");
+    const appliedOriginal = this.markOriginalResultApplied(continuation.originalResult);
     const remediationResult = `${appliedOriginal}\n\n---\n\n## Runtime verification failure\n${failure}\n\n## Proposed remediation changes (${remediationDiffs.length} files — awaiting approval)\nA Software Engineer proposed a focused fix. Approve it to resume runtime verification.`;
     this.pendingApprovalContinuation = {
       runId: continuation.runId,
@@ -485,7 +624,7 @@ The previous approach failed with this error:
 
 ${failure.slice(0, 4000)}
 
-Before responding, reason through why the previous approach failed and identify at least two viable alternatives. Choose the safest feasible alternative, then complete the original task using a materially different strategy. Do not repeat the failed approach. Respect all file scopes, tool permissions, and guardrail limits.`;
+${buildRecoveryGuidance(failure)}`;
   }
 
   /** LLM request-contract/auth errors cannot be improved by another prompt. */
@@ -558,7 +697,7 @@ Before responding, reason through why the previous approach failed and identify 
     }
     // Convert file creations to diffs for unified guardrail validation
     // (a "create" is just a diff where before="" and after=content)
-    const fileDiffs = files.map((f) => ({
+    const fileDiffs: DiffEntry[] = files.map((f) => ({
       filePath: f.path,
       before: "",
       after: f.content,
@@ -575,6 +714,10 @@ Before responding, reason through why the previous approach failed and identify 
         const validation = await this.guardrails.validate(allDiffs, agentId);
         if (!validation.allowed) {
           throw new Error(`Guardrails blocked the proposed changes: ${validation.reason ?? "policy violation"}`);
+        }
+        if (validation.warning) {
+          this.audit.log("guardrail", `Agent ${agentId}: ${validation.warning}`);
+          opts.onProgress?.("guardrail", validation.warning);
         }
       } catch (e: any) {
         this.audit.log("agent", `Agent ${agentId}: guardrail validation error: ${e?.message ?? e}`);
@@ -594,6 +737,14 @@ Before responding, reason through why the previous approach failed and identify 
         })),
         ctx.targetDir
       );
+      // applyApproved preserves input order, so a successful write maps back
+      // to the entry that produced it. Marking them keeps the approval step
+      // from re-writing the original content over any repair made later in
+      // the run (the verifier and the build-healing loop both edit these
+      // files before the user ever sees the approval dialog).
+      written.forEach((result, i) => {
+        if (result.ok && fileDiffs[i]) fileDiffs[i].writtenToDisk = true;
+      });
       const failed = written.filter((w) => !w.ok);
       if (failed.length > 0) {
         this.audit.log("agent", `Scaffold: ${failed.length} file(s) failed to write`, {
@@ -920,6 +1071,12 @@ Before responding, reason through why the previous approach failed and identify 
       if (res.files) allFiles.push(...res.files);
       node.outputs = { text: res.result };
       node.logs.push(`completed: ${res.result.length} chars`);
+      // Workers that must edit already throw when they produce nothing, but
+      // agents like Test may legitimately return prose. Say so on the node
+      // so "done" is not mistaken for "wrote something".
+      if ((res.diffs?.length ?? 0) === 0 && (res.files?.length ?? 0) === 0) {
+        node.logs.push("no file changes produced");
+      }
     });
 
     // 3. Guardrails validate the combined diff set
@@ -928,10 +1085,18 @@ Before responding, reason through why the previous approach failed and identify 
     //    the combined set for non-scaffold pipelines.
     const hasScaffoldNode = taskGraph.nodes.some((n) => n.agentId === "scaffold");
     this.audit.log("agent", `Pipeline summary: allDiffs=${allDiffs.length}, allFiles=${allFiles.length}, hasScaffold=${hasScaffoldNode}`);
+    let guardrailWarning: string | undefined;
+    let forceApproval = false;
     if (allDiffs.length > 0 && !hasScaffoldNode) {
       const validation = await this.guardrails.validate(allDiffs, "architect");
       if (!validation.allowed) {
         throw new Error(`Guardrails blocked the combined changes: ${validation.reason ?? "policy violation"}`);
+      }
+      guardrailWarning = validation.warning;
+      if (validation.requiresExplicitApproval) forceApproval = true;
+      if (guardrailWarning) {
+        this.audit.log("guardrail", guardrailWarning);
+        opts.onProgress?.("guardrail", guardrailWarning);
       }
     } else if (allDiffs.length > 0 && hasScaffoldNode) {
       // For scaffold pipelines, just log the combined count without blocking
@@ -954,7 +1119,9 @@ Before responding, reason through why the previous approach failed and identify 
         .getConfiguration("aiCodingOS.guardrails")
         .get<boolean>("autoApproveLowRisk", false);
       const risk = this.guardrails.assessRisk(allDiffs);
-      const shouldAutoApply = !requireApproval || (autoApproveLowRisk && risk.level === "low");
+      // An over-limit change must never slip through on the low-risk rule —
+      // the whole point of surfacing it is that a human looks at it.
+      const shouldAutoApply = !forceApproval && (!requireApproval || (autoApproveLowRisk && risk.level === "low"));
       if (shouldAutoApply) {
         const approved = allDiffs.map((d) => ({ ...d, approved: true }));
         const results = await this.guardrails.applyApproved(approved);
@@ -973,6 +1140,7 @@ Before responding, reason through why the previous approach failed and identify 
     const unsuccessfulNodes = taskGraph.nodes.filter((n) => n.status === "failed" || n.status === "skipped");
     const developerNextSteps = this.buildDeveloperNextSteps(allDiffs, taskGraph, outputs);
     const summary = [
+      ...(guardrailWarning ? [`> ⚠️ ${guardrailWarning}`, ""] : []),
       "## Execution plan",
       ...taskGraph.nodes.map((node) => `- ${node.displayName ?? node.id}: ${node.status}`),
       "",
@@ -1077,6 +1245,26 @@ Before responding, reason through why the previous approach failed and identify 
     return steps;
   }
 
+  /**
+   * Let every worker read the whole project.
+   *
+   * Write scopes are what keep parallel workers from colliding. Read scopes
+   * only decide what a worker is allowed to look at, and narrowing them is
+   * actively harmful: a frontend worker scoped to `client/**` cannot open the
+   * shared API contract it was told to implement against, so it invents the
+   * interface instead and the build fails on a symbol that was never
+   * exported. Planners emit these narrow read scopes by default, so repair
+   * them here rather than relying on the prompt.
+   */
+  private widenReadScope(node: TaskGraphNode): void {
+    const declared = node.readScopes ?? [];
+    if (declared.some((scope) => scope === "**")) return;
+    node.readScopes = ["**"];
+    if (declared.length > 0) {
+      node.logs.push(`Read scope widened to ** (was ${declared.join(", ")}) so shared contracts stay readable`);
+    }
+  }
+
   private toAgentInstance(node: TaskGraphNode): AgentInstance {
     return {
       instanceId: node.instanceId ?? `${node.agentId}-${node.id}`,
@@ -1085,7 +1273,9 @@ Before responding, reason through why the previous approach failed and identify 
       nodeId: node.id,
       displayName: node.displayName ?? node.agentId,
       domain: node.domain ?? "general",
-      readScopes: node.readScopes ?? ["**"],
+      // An empty array is not "no restriction", it is "nothing is readable" —
+      // assertScope throws on every path. Treat it as unset.
+      readScopes: node.readScopes?.length ? node.readScopes : ["**"],
       writeScopes: node.writeScopes ?? [],
     };
   }
@@ -1158,6 +1348,7 @@ Before responding, reason through why the previous approach failed and identify 
         node.readScopes = this.normalizeScopePatterns(node.readScopes ?? ["**"], targetDir);
         node.writeScopes = this.normalizeScopePatterns(node.writeScopes ?? [], targetDir);
       }
+      this.widenReadScope(node);
       const canonical = this.canonicalDomainWriteScopes(node);
       if (!canonical) continue;
       const current = node.writeScopes ?? [];

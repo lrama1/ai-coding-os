@@ -1,3 +1,4 @@
+import * as vscode from "vscode";
 import { Agent, AgentRunContext, AgentRunResult } from "../agent";
 import { ExecutionRunner } from "../../execution/executionRunner";
 import { SelfHealingLoop } from "../../execution/selfHealingLoop";
@@ -39,11 +40,36 @@ export class VerifierAgent extends Agent {
 
     // Step 1: Run tests
     ctx.onProgress?.("verifying", "Running local runtime checks…");
-    const runtime = await runner.runRuntimeChecks(targetDir, runCommand);
+    let runtime = await runner.runRuntimeChecks(targetDir, runCommand);
+    let buildRepairSummary = "";
     if (runtime.status === "failed") {
       ctx.audit.log("agent", `Verifier runtime check failed — ${runtime.summary}`);
-      this.broadcast(ctx, "finding", `Verifier: runtime verification failed — ${runtime.summary}`);
-      throw new Error(`Runtime verification failed: ${runtime.summary}\n${`${runtime.stdout}\n${runtime.stderr}`.slice(-4000)}`);
+
+      // A compile error is the most repairable failure there is: the compiler
+      // names the file, the line and the problem. Throwing here used to end
+      // the run over a handful of type errors in freshly generated code.
+      const repairEnabled = vscode.workspace
+        .getConfiguration("aiCodingOS.runtimeVerification")
+        .get<boolean>("repairBuildFailures", true);
+
+      if (repairEnabled) {
+        ctx.onProgress?.("healing", "Build failed — reading compiler errors…");
+        const repair = await healing.healBuild(targetDir, runtime, runCommand, (phase, message) => {
+          ctx.onProgress?.(phase, message);
+        });
+        runtime = repair.result;
+        buildRepairSummary = repair.fixed
+          ? `\n\n## Build repair\n- Compiler errors were fixed after ${repair.rounds} round(s).`
+          : `\n\n## Build repair\n- Could not fix the build after ${repair.rounds} round(s).`;
+        if (repair.fixed) {
+          this.broadcast(ctx, "info", "Verifier: build repaired ✅");
+        }
+      }
+
+      if (runtime.status === "failed") {
+        this.broadcast(ctx, "finding", `Verifier: runtime verification failed — ${runtime.summary}`);
+        throw new Error(`Runtime verification failed: ${runtime.summary}\n${`${runtime.stdout}\n${runtime.stderr}`.slice(-4000)}`);
+      }
     }
     ctx.onProgress?.("verifying", "Running tests…");
     let result: TestExecutionResult;
@@ -66,7 +92,24 @@ export class VerifierAgent extends Agent {
 
     // Step 2: If tests failed, run the self-healing loop
     let healingSummary = "";
-    if (result.status !== "passed" && result.status !== "skipped") {
+    // A non-zero exit with no failing test means the harness itself is
+    // unhappy — a build step inside the test script, a missing runner, an
+    // unhandled rejection. Healing generates fixes for *failing tests*, so
+    // with none to fix it burns rounds inventing edits to files that do not
+    // exist and finishes exactly where it started.
+    const hasRealTestFailures = result.failedTests > 0;
+    if (result.status !== "passed" && result.status !== "skipped" && !hasRealTestFailures) {
+      ctx.audit.log(
+        "agent",
+        `Verifier: test run reported ${result.status} with ${result.passedTests} passed and no failures — ` +
+          `skipping self-healing (the failure is in the test command, not in a test)`
+      );
+      this.broadcast(
+        ctx,
+        "finding",
+        `Verifier: the test command failed but no test failed (${result.summary}) — check the test script itself`
+      );
+    } else if (result.status !== "passed" && result.status !== "skipped") {
       ctx.onProgress?.("healing", `Tests failed (${result.failedTests} failures) — starting self-healing loop…`);
       const healResult = await healing.heal(targetDir, result, runCommand, (phase, message) => {
         ctx.onProgress?.(phase, message);
@@ -126,6 +169,9 @@ export class VerifierAgent extends Agent {
 
     if (healingSummary) {
       lines.push(healingSummary);
+    }
+    if (buildRepairSummary) {
+      lines.push(buildRepairSummary);
     }
 
     const text = lines.join("\n");

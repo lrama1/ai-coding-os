@@ -1,6 +1,7 @@
 import { strict as assert } from "assert";
 import {
   assembleContext,
+  buildRetrievalQuery,
   estimateTokens,
   extractIdentifiers,
   rankFiles,
@@ -39,6 +40,79 @@ describe("extractIdentifiers", () => {
   it("deduplicates case-insensitively", () => {
     const ids = extractIdentifiers("Widget widget WIDGET");
     assert.equal(ids.length, 1);
+  });
+});
+
+describe("buildRetrievalQuery", () => {
+  it("keeps the task and drops prepended upstream output", () => {
+    const prompt = [
+      "Upstream results:",
+      "Planned 40 file(s) and wrote 40.",
+      "",
+      "---",
+      "",
+      "Task:",
+      "Implement the React frontend under client/.",
+    ].join("\n");
+    const query = buildRetrievalQuery(prompt);
+    assert.equal(query, "Implement the React frontend under client/.");
+    assert.ok(!query.includes("Upstream"));
+  });
+
+  it("strips edit blocks so their contents are not searched", () => {
+    const prompt = [
+      "Upstream results:",
+      "FILE: client/src/theme.ts",
+      "<<<<<<< SEARCH",
+      "const primary = 1565;",
+      "=======",
+      "const primary = 20074;",
+      ">>>>>>> REPLACE",
+      "",
+      "---",
+      "",
+      "Task:",
+      "Add tests for the theme.",
+    ].join("\n");
+    const query = buildRetrievalQuery(prompt);
+    assert.equal(query, "Add tests for the theme.");
+  });
+
+  it("removes edit blocks that appear without an upstream preamble", () => {
+    const prompt = [
+      "Fix the failing build.",
+      "<<<<<<< SEARCH",
+      "noEmit: true",
+      "=======",
+      "composite: true",
+      ">>>>>>> REPLACE",
+    ].join("\n");
+    const query = buildRetrievalQuery(prompt);
+    assert.ok(query.startsWith("Fix the failing build."));
+    assert.ok(!query.includes("composite"));
+  });
+
+  it("drops absolute paths so directory names are not treated as symbols", () => {
+    const query = buildRetrievalQuery(
+      "Files were written to d:\\MyStuff\\git-innovation\\full-stack-29 for review"
+    );
+    assert.ok(!query.includes("MyStuff"));
+    assert.ok(query.includes("Files were written to"));
+    assert.ok(query.includes("for review"));
+  });
+
+  it("never returns an empty query", () => {
+    const prompt = "<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE";
+    assert.ok(buildRetrievalQuery(prompt).length > 0);
+  });
+
+  it("caps the query length", () => {
+    assert.ok(buildRetrievalQuery("word ".repeat(5000)).length <= 2000);
+  });
+
+  it("leaves an ordinary prompt alone", () => {
+    const prompt = "Rename handleSubmit in the dashboard component.";
+    assert.equal(buildRetrievalQuery(prompt), prompt);
   });
 });
 
