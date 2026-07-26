@@ -9,11 +9,14 @@ import {
   PlannedFile,
   ScaffoldPlan,
   buildFilePrompt,
+  buildRepairPrompt,
+  formatManifest,
   orderPlanIntoLayers,
   parseScaffoldPlan,
   pickGeneratedFile,
   validateGeneratedContent,
 } from "../scaffoldPlan";
+import { recordGeneration } from "../../execution/generationContext";
 
 /**
  * ScaffoldAgent — creates new projects, files, and directory structures.
@@ -169,6 +172,11 @@ export class ScaffoldAgent extends Agent {
       return undefined;
     }
 
+    // Critique the plan before paying for sixty file generations, and
+    // extract the acceptance criteria the verifier will check the finished
+    // project against. Must run before layer ordering — it can add files.
+    const acceptanceCriteria = await this.critiquePlan(ctx, plan, maxFiles);
+
     const layers = orderPlanIntoLayers(plan.files);
     if (plan.droppedFiles) {
       // Planners list config first and application code last, so the cap
@@ -187,11 +195,28 @@ export class ScaffoldAgent extends Agent {
         plan.files.map((f) => f.path).join(", ")
     );
 
+    // Hand the generator's context to whoever repairs this project later.
+    // healBuild and the test-healing loop are fresh LLM calls; without this
+    // they reconstruct intent from stack traces and diagnostics alone, and
+    // their guesses regularly contradict the manifest the project was
+    // written against.
+    const generationRoot = ctx.targetDir ?? this.workspaceRoot();
+    if (generationRoot) {
+      recordGeneration(generationRoot, {
+        request: ctx.prompt,
+        manifestText: formatManifest(plan.files),
+        notes: plan.notes,
+        acceptanceCriteria,
+      });
+    }
+
     const generated: GeneratedFile[] = [];
     const failed: string[] = [];
     let done = 0;
+    let repaired = 0;
 
-    for (const layer of layers) {
+    for (let i = 0; i < layers.length; i++) {
+      const layer = layers[i];
       await this.forEachConcurrent(layer, concurrency, async (target) => {
         ctx.onProgress?.("executing", `Writing ${target.path} (${++done}/${plan.files.length})…`);
         const content = await this.generateOneFile(ctx, {
@@ -213,6 +238,16 @@ export class ScaffoldAgent extends Agent {
         }
         generated.push({ path: target.path, content });
       });
+
+      // Typecheck what exists so far, while this agent still holds the
+      // manifest. Errors caught here cost one short completion each; the
+      // same errors caught by healBuild cost an install+build round and a
+      // fresh LLM call that has to reconstruct intent from diagnostics.
+      // The final layer gets a second pass because its repairs have no
+      // later layer to catch what they introduce.
+      repaired += await this.checkAndRepairLayer(ctx, plan.files, generated, budgetTokens, {
+        finalLayer: i === layers.length - 1,
+      });
     }
 
     if (generated.length === 0) {
@@ -222,6 +257,7 @@ export class ScaffoldAgent extends Agent {
 
     const summary = [
       `Planned ${plan.files.length} file(s) and wrote ${generated.length}.`,
+      repaired > 0 ? `Repaired ${repaired} file(s) flagged by the pre-build typecheck.` : "",
       failed.length > 0 ? `Could not write: ${failed.join(", ")}.` : "",
       plan.notes ?? "",
     ]
@@ -238,6 +274,83 @@ export class ScaffoldAgent extends Agent {
       text: summary,
       files: generated.map((g) => ({ path: g.path, content: g.content, overwrite: false })),
     };
+  }
+
+  /**
+   * Cross-check and critique the manifest before generation, and extract
+   * acceptance criteria for the verifier's spec check.
+   *
+   * Mutates `plan.files` additively: mechanical fixes add under-declared
+   * dependsOn edges for free, and one critique call may add genuinely
+   * missing files (a route the request implies, a page nobody planned) plus
+   * more edges. The critique can only ADD — a critique that could rewrite
+   * the plan would be a second planner, and two planners disagree.
+   *
+   * Returns the acceptance criteria (possibly empty). Never throws: a
+   * failed critique costs the criteria, not the run.
+   */
+  private async critiquePlan(ctx: AgentRunContext, plan: ScaffoldPlan, maxFiles: number): Promise<string[]> {
+    const {
+      mechanicalPlanChecks,
+      applyMechanicalFixes,
+      buildPlanCritiquePrompt,
+      parsePlanCritique,
+      applyPlanCritique,
+      PLAN_CRITIQUE_SYSTEM,
+    } = require("../planCritique") as typeof import("../planCritique");
+
+    // Mechanical pass first — free, and its findings inform the critique.
+    let warnings: import("../planCritique").PlanWarning[] = [];
+    try {
+      warnings = mechanicalPlanChecks(plan.files);
+      const added = applyMechanicalFixes(plan.files, warnings);
+      if (added > 0) {
+        ctx.audit.log("agent", `Scaffold: mechanical plan check added ${added} under-declared dependsOn edge(s)`);
+      }
+      const duplicates = warnings.filter((w) => w.kind === "duplicate-export");
+      if (duplicates.length > 0) {
+        ctx.audit.log(
+          "agent",
+          `Scaffold: manifest has duplicate exports — ${duplicates.map((w) => w.message).join("; ")}`
+        );
+      }
+    } catch (e: any) {
+      ctx.audit.log("agent", `Scaffold: mechanical plan check failed (${e?.message ?? e})`);
+    }
+
+    if (!vscode.workspace.getConfiguration("aiCodingOS.scaffold").get<boolean>("planCritique", true)) {
+      return [];
+    }
+
+    try {
+      ctx.onProgress?.("planning", "Reviewing the plan against the request…");
+      const answer = await this.complete(
+        ctx,
+        PLAN_CRITIQUE_SYSTEM,
+        buildPlanCritiquePrompt(ctx.prompt, formatManifest(plan.files), warnings)
+      );
+      const critique = parsePlanCritique(answer);
+      const { addedFiles, addedDeps } = applyPlanCritique(plan.files, critique, { maxFiles });
+      if (addedFiles > 0 || addedDeps > 0) {
+        ctx.audit.log(
+          "agent",
+          `Scaffold: plan critique added ${addedFiles} file(s) and ${addedDeps} dependsOn edge(s)` +
+            (critique.notes ? ` — ${critique.notes}` : "")
+        );
+        ctx.onProgress?.("planning", `Plan review added ${addedFiles} missing file(s)`);
+      }
+      if (critique.criteria.length > 0) {
+        ctx.audit.log(
+          "agent",
+          `Scaffold: acceptance criteria extracted (${critique.criteria.length}): ` +
+            critique.criteria.map((c, i) => `${i + 1}. ${c}`).join(" | ")
+        );
+      }
+      return critique.criteria;
+    } catch (e: any) {
+      ctx.audit.log("agent", `Scaffold: plan critique failed (${e?.message ?? e}); continuing with the original plan`);
+      return [];
+    }
   }
 
   /**
@@ -297,6 +410,132 @@ export class ScaffoldAgent extends Agent {
 
     ctx.audit.log("agent", `Scaffold: giving up on ${opts.target.path} after 2 attempts`);
     return undefined;
+  }
+
+  /**
+   * Shadow-typecheck the files generated so far and repair what it flags.
+   *
+   * Mutates entries of `generated` in place with repaired content. Returns
+   * the number of files repaired. Never throws — a broken checker must not
+   * cost a scaffold run that healBuild could still save.
+   */
+  private async checkAndRepairLayer(
+    ctx: AgentRunContext,
+    plan: PlannedFile[],
+    generated: GeneratedFile[],
+    budgetTokens: number,
+    opts: { finalLayer: boolean }
+  ): Promise<number> {
+    const cfg = vscode.workspace.getConfiguration("aiCodingOS.scaffold");
+    if (!cfg.get<boolean>("layerTypecheck", true)) return 0;
+    // Only TypeScript projects can be shadow-checked today.
+    if (!generated.some((g) => /\.(ts|tsx)$/.test(g.path))) return 0;
+
+    let repairedCount = 0;
+    const byPath = new Map(plan.map((f) => [f.path, f]));
+    // The final layer's repairs can themselves introduce errors with no
+    // later layer to catch them, so it gets one extra check+repair pass.
+    const passes = opts.finalLayer ? 2 : 1;
+
+    for (let pass = 0; pass < passes; pass++) {
+      let result: import("../../execution/shadowTypecheck").ShadowCheckResult;
+      try {
+        const { shadowTypecheck } = require("../../execution/shadowTypecheck") as typeof import("../../execution/shadowTypecheck");
+        result = shadowTypecheck(generated);
+      } catch (e: any) {
+        ctx.audit.log("agent", `Scaffold: shadow typecheck unavailable (${e?.message ?? e}) — skipping`);
+        return repairedCount;
+      }
+
+      if (result.diagnostics.length === 0) {
+        if (pass === 0 && result.checkedFiles > 0) {
+          ctx.audit.log(
+            "agent",
+            `Scaffold: shadow typecheck clean (${result.checkedFiles} file(s), ` +
+              `${result.rawCount} environment diagnostic(s) ignored)`
+          );
+        }
+        return repairedCount;
+      }
+
+      const byFile = new Map<string, string[]>();
+      for (const d of result.diagnostics) {
+        const list = byFile.get(d.filePath) ?? [];
+        list.push(`line ${d.line} [TS${d.code}]: ${d.message}`);
+        byFile.set(d.filePath, list);
+      }
+      ctx.audit.log(
+        "agent",
+        `Scaffold: shadow typecheck found ${result.diagnostics.length} error(s) in ` +
+          `${byFile.size} file(s) — repairing before the next layer`
+      );
+      ctx.onProgress?.(
+        "executing",
+        `Typecheck: fixing ${result.diagnostics.length} error(s) in ${byFile.size} file(s)…`
+      );
+
+      let repairedThisPass = 0;
+      for (const [filePath, diagnostics] of byFile) {
+        const entry = generated.find((g) => g.path === filePath);
+        const planned = byPath.get(filePath);
+        if (!entry || !planned) continue;
+
+        const repairedContent = await this.repairOneFile(ctx, {
+          request: ctx.prompt,
+          plan,
+          target: planned,
+          currentContent: entry.content,
+          diagnostics,
+          generated: generated.filter((g) => g.path !== filePath),
+          budgetTokens,
+        });
+        if (repairedContent !== undefined && repairedContent !== entry.content) {
+          entry.content = repairedContent;
+          repairedThisPass++;
+        }
+      }
+
+      repairedCount += repairedThisPass;
+      // Nothing was repaired — a second pass would re-ask the same question
+      // with the same inputs.
+      if (repairedThisPass === 0) return repairedCount;
+    }
+
+    return repairedCount;
+  }
+
+  /**
+   * Repair one file the shadow typecheck flagged. One attempt — this is a
+   * cheap generation-time net, not a substitute for healBuild's rounds.
+   */
+  private async repairOneFile(
+    ctx: AgentRunContext,
+    opts: import("../scaffoldPlan").RepairPromptOptions
+  ): Promise<string | undefined> {
+    try {
+      const prompt = buildRepairPrompt(opts);
+      const { parsed } = await this.completeExpectingEdits(
+        ctx,
+        SCAFFOLD_FILE_SYSTEM,
+        prompt,
+        (t) => toFileCreations(parseEditBlocks(t)),
+        { useTools: false }
+      );
+      const match = pickGeneratedFile(parsed, opts.target.path);
+      if (!match) {
+        ctx.audit.log("agent", `Scaffold: repair for ${opts.target.path} returned the wrong file — keeping original`);
+        return undefined;
+      }
+      const problem = validateGeneratedContent(opts.target.path, match.content);
+      if (problem) {
+        ctx.audit.log("agent", `Scaffold: repair for ${opts.target.path} rejected — ${problem}`);
+        return undefined;
+      }
+      return match.content;
+    } catch (e: any) {
+      ctx.audit.log("agent", `Scaffold: repair for ${opts.target.path} failed (${e?.message ?? e})`);
+      return undefined;
+    }
   }
 
   /** Run a bounded number of tasks at a time. */

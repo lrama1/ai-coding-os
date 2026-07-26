@@ -36,6 +36,28 @@ export class CommandHandlers {
     this.registerCommand("aiCodingOS.openTaskGraph", () => this.svc.panelProvider.openTaskGraph());
     this.registerCommand("aiCodingOS.openFlowGraph", () => { this.svc.flowGraphView.openOrReveal(); });
     this.registerCommand("aiCodingOS.openSettings", () => this.svc.settingsViewProvider.openOrReveal());    this.registerCommand("aiCodingOS.showLog", () => { this.svc.logChannel.show(false); });
+    // The post-scaffold notification is transient; this command is the
+    // durable way to open the most recently generated project (palette:
+    // "AI Coding OS: Open Generated Project").
+    this.registerCommand("aiCodingOS.openGeneratedProject", async () => {
+      const targetDir = this.svc.agentHost.getLastTargetDir();
+      if (!targetDir || !require("fs").existsSync(targetDir)) {
+        vscode.window.showInformationMessage("AI Coding OS: No generated project found from a previous run.");
+        return;
+      }
+      const OPEN_NEW = "Open in New Window";
+      const OPEN_HERE = "Open Here";
+      const hasWorkspace = (vscode.workspace.workspaceFolders?.length ?? 0) > 0;
+      const choice = await vscode.window.showInformationMessage(
+        `Open the generated project at ${targetDir}?` + (hasWorkspace ? "" : " (Open Here reloads this window.)"),
+        OPEN_NEW,
+        OPEN_HERE
+      );
+      if (!choice) return;
+      await vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(targetDir), {
+        forceNewWindow: choice === OPEN_NEW,
+      });
+    });
     this.registerCommand("aiCodingOS.listModels", async () => {
       try {
         const models = await vscode.lm.selectChatModels();

@@ -3,6 +3,8 @@ import { Agent, AgentRunContext, AgentRunResult } from "../agent";
 import { ExecutionRunner } from "../../execution/executionRunner";
 import { SelfHealingLoop } from "../../execution/selfHealingLoop";
 import { TestExecutionResult } from "../../execution/types";
+import { getGenerationRecord } from "../../execution/generationContext";
+import { SPEC_CHECK_SYSTEM, buildSpecCheckPrompt, parseSpecCheckSummary } from "../planCritique";
 
 /**
  * VerifierAgent — verifies that a generated project actually works.
@@ -178,10 +180,68 @@ export class VerifierAgent extends Agent {
       lines.push(buildRepairSummary);
     }
 
+    // Step 4: check the finished project against its acceptance criteria.
+    // "It compiles and the tests pass" is not the spec: a project that
+    // builds cleanly but implements half the request used to pass every
+    // gate. This is the only step that compares the output to the request.
+    const specSummary = await this.checkAcceptanceCriteria(ctx, targetDir);
+    if (specSummary) lines.push(specSummary);
+
     const text = lines.join("\n");
     ctx.audit.log("agent", `Verifier completed (${result.status}) — ${result.summary}`);
 
     return { text };
+  }
+
+  /**
+   * Compare the real project against the acceptance criteria extracted at
+   * plan time. Runs with read-only tools so MET/UNMET verdicts are grounded
+   * in the actual files rather than the model's memory of the plan. Never
+   * throws — a failed spec check costs the report section, not the run.
+   */
+  private async checkAcceptanceCriteria(ctx: AgentRunContext, targetDir: string): Promise<string> {
+    const enabled = vscode.workspace
+      .getConfiguration("aiCodingOS.runtimeVerification")
+      .get<boolean>("specCheck", true);
+    if (!enabled) return "";
+
+    const record = getGenerationRecord(targetDir);
+    if (!record?.acceptanceCriteria || record.acceptanceCriteria.length === 0) return "";
+
+    try {
+      ctx.onProgress?.("verifying", `Checking ${record.acceptanceCriteria.length} acceptance criteria against the project…`);
+      const answer = await this.completeWithTools(
+        ctx,
+        SPEC_CHECK_SYSTEM,
+        buildSpecCheckPrompt(record.request, record.acceptanceCriteria)
+      );
+      const { met, unmet, partial } = parseSpecCheckSummary(answer);
+      const total = record.acceptanceCriteria.length;
+
+      if (unmet > 0 || partial > 0) {
+        this.broadcast(
+          ctx,
+          "finding",
+          `Verifier: spec check — ${met}/${total} criteria met, ${unmet} unmet, ${partial} partial. See the verification report.`
+        );
+        // The refactor agent is the one who can close the gap; say so on the
+        // bus rather than burying it in the report.
+        this.tell(
+          ctx,
+          "refactor",
+          "request",
+          `The generated project does not fully satisfy the request: ${unmet} acceptance criteria unmet, ${partial} partial. Details in the verifier report.`
+        );
+      } else if (met > 0) {
+        this.broadcast(ctx, "info", `Verifier: spec check — all ${met} acceptance criteria met ✅`);
+      }
+      ctx.audit.log("agent", `Verifier spec check: ${met} met, ${unmet} unmet, ${partial} partial of ${total}`);
+
+      return `\n\n### Spec check (${met}/${total} criteria met)\n${answer.trim()}`;
+    } catch (e: any) {
+      ctx.audit.log("agent", `Verifier spec check failed: ${e?.message ?? e}`);
+      return "";
+    }
   }
 
   private getWorkspaceRoot(): string {

@@ -61,6 +61,11 @@
         "category": "AI Coding OS"
       },
       {
+        "command": "aiCodingOS.openGeneratedProject",
+        "title": "AI Coding OS: Open Generated Project",
+        "category": "AI Coding OS"
+      },
+      {
         "command": "aiCodingOS.reindexWorkspace",
         "title": "AI Coding OS: Re-index Workspace",
         "category": "AI Coding OS",
@@ -371,6 +376,11 @@
           "default": true,
           "description": "When the build or type-check fails, feed the compiler errors back to the model and retry, up to aiCodingOS.agents.maxRecoveryAttempts times. Disable to fail immediately on the first build error."
         },
+        "aiCodingOS.runtimeVerification.specCheck": {
+          "type": "boolean",
+          "default": true,
+          "description": "After build and tests, check the generated project against the acceptance criteria extracted at plan time (one model call with read-only tools). Reports MET/UNMET per criterion, so a project that compiles but implements half the request is flagged instead of passing silently."
+        },
         "aiCodingOS.runtimeVerification.commandTimeoutMs": {
           "type": "number",
           "default": 120000,
@@ -382,6 +392,11 @@
           "default": 48000,
           "minimum": 2000,
           "description": "Approximate token budget for file contents sent to an agent. Files are ranked by relevance to the prompt and included in full until the budget is reached. Raise for large-context models, lower to reduce cost."
+        },
+        "aiCodingOS.context.editorSignals": {
+          "type": "boolean",
+          "default": true,
+          "description": "Tell agents what you are looking at: the active file, your selection or cursor area, other open tabs, and current problems in those files. The active file and open tabs also rank higher in context retrieval, so \"fix this\" refers to the file in front of you. Disable to keep editor state out of prompts."
         },
         "aiCodingOS.context.historyMaxTokens": {
           "type": "number",
@@ -413,6 +428,33 @@
           "minimum": 1,
           "maximum": 8,
           "description": "How many scaffold files to generate at once. Only files that do not import each other run in parallel. Lower this if your provider rate-limits."
+        },
+        "aiCodingOS.scaffold.layerTypecheck": {
+          "type": "boolean",
+          "default": true,
+          "description": "Typecheck generated TypeScript files in memory after each dependency layer and repair errors immediately, while the scaffold model still has the plan in context. Catches cross-file type mismatches before the first real build, so far fewer build-repair rounds are needed. Costs one extra model call per flagged file."
+        },
+        "aiCodingOS.scaffold.planCritique": {
+          "type": "boolean",
+          "default": true,
+          "description": "Review the planned file manifest against the request before any code is generated: one extra model call that adds genuinely missing files and under-declared dependencies, and extracts acceptance criteria that the verifier later checks the finished project against. Mechanical cross-checks (duplicate exports, undeclared type dependencies) run regardless of this setting."
+        },
+        "aiCodingOS.approval.preApprovalTypecheck": {
+          "type": "boolean",
+          "default": true,
+          "description": "Before showing the approval dialog, apply the proposed edits to in-memory copies of the files and typecheck the outcome. New compile errors the edits would introduce are repaired first, so you approve changes that are already known to compile instead of discovering breakage afterwards."
+        },
+        "aiCodingOS.approval.autoApproveRemediation": {
+          "type": "boolean",
+          "default": true,
+          "description": "After you approve a change, apply follow-up fixes from verification (compiler or runtime remediation) without another dialog — as long as every fixed file is one you already approved. A fix that touches any other file still asks. All auto-applied fixes are logged, snapshotted, and can be rolled back."
+        },
+        "aiCodingOS.approval.autoApproveRemediationRounds": {
+          "type": "number",
+          "default": 3,
+          "minimum": 0,
+          "maximum": 10,
+          "description": "How many remediation rounds may be auto-applied per approval before a human is asked again. A repair loop that has not converged after this many rounds needs eyes on it."
         },
         "aiCodingOS.tools.enabled": {
           "type": "boolean",

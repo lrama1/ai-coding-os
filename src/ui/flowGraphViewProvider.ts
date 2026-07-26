@@ -73,10 +73,18 @@ export class FlowGraphViewProvider implements vscode.Disposable {
 
   /** Set a new task graph (resets the view). */
   setTaskGraph(runId: string, graph: TaskGraph): void {
-    const messages = this.snapshots.get(runId)?.messages ?? [];
-    this.snapshots.set(runId, { graph, messages });
+    const previous = this.snapshots.get(runId);
+    this.snapshots.set(runId, { graph, messages: previous?.messages ?? [], setupSteps: previous?.setupSteps });
     this.activeRunId = runId;
     if (this.panel) this.postActiveSnapshot();
+  }
+
+  /** Attach the run's derived setup/run instructions (markdown lines). */
+  setSetupSteps(runId: string, steps: string[]): void {
+    const snapshot = this.snapshots.get(runId);
+    if (!snapshot || steps.length === 0) return;
+    snapshot.setupSteps = steps;
+    if (this.activeRunId === runId) this.postActiveSnapshot();
   }
 
   /** Whether a retained graph exists for a conversation run. */

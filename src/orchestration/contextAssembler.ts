@@ -15,7 +15,10 @@
 export interface ContextSource {
   listFiles(root: string): Promise<string[]>;
   readFile(filePath: string): Promise<string>;
-  searchSemantic(query: string, topK: number): Promise<Array<{ filePath: string; score: number }>>;
+  searchSemantic(
+    query: string,
+    topK: number
+  ): Promise<Array<{ filePath: string; score: number; line?: number }>>;
   searchSymbols(name: string, limit: number): Promise<Array<{ filePath: string }>>;
 }
 
@@ -158,6 +161,66 @@ export function rankFiles(
     .map((s) => s.filePath);
 }
 
+/** Relative import specifiers in a file body. */
+const IMPORT_SPEC_RE = /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["'](\.\.?\/[^"']+)["']/g;
+
+/**
+ * Resolve the relative imports of `content` against the candidate file set.
+ * One hop only — "what the top hits import" is the related-files signal;
+ * transitive closure would pull in half the project. Exported for tests.
+ */
+export function importNeighbours(filePath: string, content: string, allFiles: Set<string>): string[] {
+  const norm = (p: string) => p.replace(/\\/g, "/");
+  const dir = norm(filePath).split("/").slice(0, -1);
+  const out: string[] = [];
+  for (const m of content.matchAll(IMPORT_SPEC_RE)) {
+    const parts = [...dir];
+    for (const seg of m[1].split("/")) {
+      if (seg === "" || seg === ".") continue;
+      if (seg === "..") parts.pop();
+      else parts.push(seg);
+    }
+    const base = parts.join("/");
+    const stripped = base.replace(/\.(js|jsx|mjs|cjs)$/, "");
+    for (const root of [base, stripped]) {
+      for (const suffix of ["", ".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.tsx"]) {
+        const candidate = root + suffix;
+        if (allFiles.has(candidate)) {
+          out.push(candidate);
+          break;
+        }
+      }
+    }
+  }
+  return [...new Set(out)];
+}
+
+/**
+ * Extract a window around a line, snapped to blank-line boundaries where
+ * possible so the excerpt starts and ends at natural seams.
+ */
+export function excerptAround(content: string, line: number, windowLines = 60): { text: string; startLine: number; endLine: number } {
+  const lines = content.split(/\r?\n/);
+  const idx = Math.max(0, Math.min(lines.length - 1, line - 1));
+  let start = Math.max(0, idx - Math.floor(windowLines / 3));
+  let end = Math.min(lines.length, start + windowLines);
+  // Snap outward to the nearest blank line within a few lines, so functions
+  // are not cut mid-signature.
+  for (let i = start; i > Math.max(0, start - 5); i--) {
+    if (lines[i - 1]?.trim() === "") {
+      start = i;
+      break;
+    }
+  }
+  for (let i = end; i < Math.min(lines.length, end + 5); i++) {
+    if (lines[i]?.trim() === "") {
+      end = i;
+      break;
+    }
+  }
+  return { text: lines.slice(start, end).join("\n"), startLine: start + 1, endLine: end };
+}
+
 /** Build the file-body context block for an agent. */
 export async function assembleContext(opts: AssembleOptions): Promise<AssembledContext> {
   const { prompt, root, source, budgetTokens, boost } = opts;
@@ -183,12 +246,17 @@ export async function assembleContext(opts: AssembleOptions): Promise<AssembledC
   const query = buildRetrievalQuery(prompt);
 
   // 1. Semantic relevance — the index is AST-chunked, so keep the best
-  //    chunk score per file.
+  //    chunk score per file, and remember WHERE the best chunk was so an
+  //    oversized file can be excerpted around it instead of skipped.
   const semanticScores = new Map<string, number>();
+  const bestHitLine = new Map<string, number>();
   try {
     for (const hit of await source.searchSemantic(query, 40)) {
       const prev = semanticScores.get(hit.filePath);
-      if (prev === undefined || hit.score > prev) semanticScores.set(hit.filePath, hit.score);
+      if (prev === undefined || hit.score > prev) {
+        semanticScores.set(hit.filePath, hit.score);
+        if (hit.line !== undefined) bestHitLine.set(hit.filePath, hit.line);
+      }
     }
   } catch {
     // Index unavailable (e.g. freshly scaffolded project) — ranking still works.
@@ -204,9 +272,41 @@ export async function assembleContext(opts: AssembleOptions): Promise<AssembledC
     // Symbol table unavailable — ranking still works.
   }
 
-  const ranked = rankFiles(allFiles, semanticScores, symbolHits, boost);
+  // 3. One hop along the import graph from the strongest hits: the files a
+  //    relevant file imports are the types and helpers its code is written
+  //    against, and edits to the hit usually need to see them. Related-files
+  //    ranking, not transitive closure.
+  const neighbourHits = new Set<string>();
+  try {
+    const allSet = new Set(allFiles.map((f) => f.replace(/\\/g, "/")));
+    const topHits = [...semanticScores.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([f]) => f);
+    for (const hit of topHits) {
+      let content: string;
+      try {
+        content = await source.readFile(hit);
+      } catch {
+        continue;
+      }
+      for (const n of importNeighbours(hit.replace(/\\/g, "/"), content, allSet)) {
+        if (!semanticScores.has(n)) neighbourHits.add(n);
+      }
+    }
+  } catch {
+    // Import expansion is a bonus signal; ranking still works without it.
+  }
 
-  // 3. Fill the budget with whole files. Reserve room for the tree summary.
+  const combinedBoost = (filePath: string): number => {
+    let extra = neighbourHits.has(filePath.replace(/\\/g, "/")) ? 4 : 0;
+    if (boost) extra += boost(filePath);
+    return extra;
+  };
+
+  const ranked = rankFiles(allFiles, semanticScores, symbolHits, combinedBoost);
+
+  // 4. Fill the budget with whole files. Reserve room for the tree summary.
   const perFileCap = Math.max(1000, Math.floor(budgetTokens * 0.35));
   const includedFiles: string[] = [];
   const omittedFiles: string[] = [];
@@ -228,6 +328,24 @@ export async function assembleContext(opts: AssembleOptions): Promise<AssembledC
 
     const cost = estimateTokens(content);
     if (cost > perFileCap || used + cost > budgetTokens) {
+      // A file too big for the budget used to be skipped entirely — even
+      // when it contained the single most relevant function in the repo.
+      // If the index told us where the best chunk is, include an excerpt
+      // around it instead of nothing.
+      const hitLine = bestHitLine.get(filePath);
+      if (hitLine !== undefined && used < budgetTokens) {
+        const ex = excerptAround(content, hitLine);
+        const exCost = estimateTokens(ex.text);
+        if (exCost <= budgetTokens - used) {
+          parts.push(
+            `### ${filePath} (excerpt — lines ${ex.startLine}-${ex.endLine} of a file too large to include whole)\n` +
+              `\`\`\`\n${ex.text}\n\`\`\``
+          );
+          includedFiles.push(filePath);
+          used += exCost;
+          continue;
+        }
+      }
       omittedFiles.push(filePath);
       continue;
     }
@@ -236,7 +354,7 @@ export async function assembleContext(opts: AssembleOptions): Promise<AssembledC
     used += cost;
   }
 
-  // 4. Always show what else exists, so the agent knows the shape of the repo
+  // 5. Always show what else exists, so the agent knows the shape of the repo
   //    even for files whose bodies did not fit.
   const maxTree = opts.maxTreeEntries ?? 200;
   const treeFiles = allFiles.filter(isContextCandidate);

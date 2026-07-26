@@ -2,7 +2,8 @@ import * as vscode from "vscode";
 import * as path from "path";
 import { ExecutionRunner } from "./executionRunner";
 import { RuntimeCheckResult, TestExecutionResult } from "./types";
-import { diagnosticFiles, parseBuildDiagnostics } from "./buildDiagnostics";
+import { detectEnvironmentProblem, diagnosticFiles, parseBuildDiagnostics, parseNpmWorkspaceLocation } from "./buildDiagnostics";
+import { detectPackageManager } from "./packageManager";
 import { CodeDiagnostic, buildDiagnosticsReport, filterRepairable } from "./diagnosticsReport";
 import { AuditLog } from "../orchestration/auditLog";
 import { LlmClientFactory } from "../llm/llmClient";
@@ -17,6 +18,7 @@ import {
   toFileCreations,
 } from "../orchestration/editBlocks";
 import { DiffEntry, FileCreation } from "../shared/types";
+import { formatGenerationContext, getGenerationRecord } from "./generationContext";
 
 /**
  * SelfHealingLoop — the "Self-Healing" differentiator.
@@ -224,13 +226,69 @@ export class SelfHealingLoop {
       // cap low enough to saturate makes every round look identical.
       const parsed = parseBuildDiagnostics(output, { maxItems: 5000 });
       // The failing check knows where it ran, so relative compiler paths
-      // resolve correctly even in a monorepo with several packages.
+      // resolve correctly even in a monorepo with several packages — but a
+      // workspace-mode build (`npm run build --workspace=x`) runs from the
+      // ROOT while the compiler prints paths relative to the failing
+      // PACKAGE, which may be nested two levels down (packages/renderer).
+      // npm names that package exactly; trust it over directory probing.
       const failedCheck = [...current.checks].reverse().find((c) => c.status === "failed");
-      const buildRoot = failedCheck?.cwd ?? cwd;
+      let buildRoot = failedCheck?.cwd ?? cwd;
+      const workspaceLocation = parseNpmWorkspaceLocation(output);
+      if (workspaceLocation && path.resolve(workspaceLocation) !== path.resolve(buildRoot)) {
+        try {
+          await vscode.workspace.fs.stat(vscode.Uri.file(workspaceLocation));
+          this.audit.log(
+            "agent",
+            `Build repair: failing workspace member is ${workspaceLocation} (from npm error location)`
+          );
+          buildRoot = workspaceLocation;
+        } catch {
+          // npm printed a location that does not exist here (foreign CI
+          // output pasted into a script?) — keep the check's cwd.
+        }
+      }
 
       const located = await this.locateDiagnostics(buildRoot, parsed);
       const { repairable, missingDependencies } = filterRepairable(located);
       if (repairable.length === 0 && missingDependencies.length === 0) {
+        // No compiler diagnostics at all. Before giving up, check whether the
+        // failure is the environment rather than the code: a missing tool
+        // ("'vite' is not recognized") or an uninstalled workspace member
+        // produces zero diagnostics, and the remedy is an install, not an
+        // edit. This is once-per-heal — if the install does not clear it,
+        // repeating the install will not either.
+        const env = round === 0 ? detectEnvironmentProblem(output) : undefined;
+        if (env) {
+          const pm = detectPackageManager(cwd, {
+            exists: (p) => require("fs").existsSync(p),
+            readFile: (p) => {
+              try {
+                return require("fs").readFileSync(p, "utf8");
+              } catch {
+                return undefined;
+              }
+            },
+          });
+          this.audit.log("agent", `Build repair: environment problem (${env.detail}); running ${pm} install at the workspace root`);
+          onProgress?.("healing", `Build failed on the environment, not the code (${env.detail}) — running ${pm} install…`);
+          const install = await runCommand(pm, ["install"], cwd);
+          if (install.exitCode !== 0) {
+            onProgress?.("healing", `${pm} install failed — stopping`);
+            this.audit.log("agent", `Build repair: ${pm} install failed (${install.stderr.slice(-500)})`);
+            break;
+          }
+          onProgress?.("healing", "Dependencies installed — re-running build…");
+          const next = await this.runner.runRuntimeChecks(cwd, runCommand);
+          if (next.status !== "failed") {
+            this.audit.log("agent", `Build repair: fixed by ${pm} install (environment, not code)`);
+            onProgress?.("healing", "Build fixed by installing dependencies ✅");
+            return { result: next, rounds: round + 1, fixed: true };
+          }
+          // The install helped or changed the failure; loop again with the
+          // fresh output, which may now contain real compiler diagnostics.
+          current = next;
+          continue;
+        }
         onProgress?.("healing", "Build failed but no compiler diagnostics could be read — stopping");
         this.audit.log("agent", "Build repair: no diagnostics parsed from build output");
         break;
@@ -332,6 +390,11 @@ export class SelfHealingLoop {
     const report = buildDiagnosticsReport(repairable, { maxItems: 40, maxPerFile: 10 });
     const sourceFiles = await this.readFilesForDiagnostics(buildRoot, repairable);
     const manifests = await this.readPackageManifests(buildRoot);
+    // What the generator knew: the request and the export-contract manifest.
+    // Without it, "two files disagree about a type" is a coin toss; with it,
+    // the manifest says which side is right.
+    const generation = getGenerationRecord(buildRoot);
+    const generationSection = generation ? `${formatGenerationContext(generation)}\n\n---\n\n` : "";
 
     const dependencyNote =
       missingDependencies.length > 0
@@ -345,7 +408,7 @@ export class SelfHealingLoop {
           `a published package, it belongs in the tsconfig "paths" mapping, not in the manifest.`
         : "";
 
-    const prompt = `Round ${round}: the project fails to compile. Fix the errors below.
+    const prompt = `${generationSection}Round ${round}: the project fails to compile. Fix the errors below.
 
 ${report.text}${dependencyNote}
 
@@ -435,12 +498,25 @@ the corrected lines
   ): Promise<CodeDiagnostic[]> {
     if (diagnostics.length === 0) return diagnostics;
 
+    const SKIP_DIRS = ["node_modules", ".git", "dist", "build", "out", "target", ".venv", "venv", "coverage"];
     const candidateDirs: string[] = [buildRoot];
     try {
       for (const [name, kind] of await vscode.workspace.fs.readDirectory(vscode.Uri.file(buildRoot))) {
         if (kind !== vscode.FileType.Directory) continue;
-        if (["node_modules", ".git", "dist", "build", "out", "target", ".venv", "venv"].includes(name)) continue;
-        candidateDirs.push(path.join(buildRoot, name));
+        if (SKIP_DIRS.includes(name)) continue;
+        const child = path.join(buildRoot, name);
+        candidateDirs.push(child);
+        // Workspace members commonly live one level deeper (packages/x,
+        // apps/x). One extra level of probing covers them; deeper nesting
+        // is rare enough that the npm-location fast path handles it.
+        try {
+          for (const [sub, subKind] of await vscode.workspace.fs.readDirectory(vscode.Uri.file(child))) {
+            if (subKind !== vscode.FileType.Directory || SKIP_DIRS.includes(sub)) continue;
+            candidateDirs.push(path.join(child, sub));
+          }
+        } catch {
+          // Unreadable child — skip its subdirectories.
+        }
       }
     } catch {
       // Unreadable root; fall back to the root itself.
@@ -546,8 +622,13 @@ the corrected lines
     // generated (server/src/routes/*.ts against a hexagonal layout). Every
     // such edit is rejected on apply and the round is wasted.
     const projectFiles = await this.listProjectFiles(cwd);
+    // The generator's request and manifest, when this project was just
+    // scaffolded: a failing assertion can mean the code is wrong OR the test
+    // is wrong, and only the original intent says which.
+    const generation = getGenerationRecord(cwd);
+    const generationSection = generation ? `${formatGenerationContext(generation)}\n\n---\n\n` : "";
 
-    const prompt = `The following tests failed in round ${round} of the self-healing loop.
+    const prompt = `${generationSection}The following tests failed in round ${round} of the self-healing loop.
 
 ${failureContext}
 

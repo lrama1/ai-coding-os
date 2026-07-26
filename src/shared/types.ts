@@ -154,6 +154,12 @@ export interface TaskGraph {
 export interface FlowGraphSnapshot {
   graph: TaskGraph;
   messages: AgentMessage[];
+  /**
+   * Stack-aware setup/run instructions derived from the generated files
+   * (venv creation, installs, dev servers). Markdown: commands arrive as
+   * `inline code` or fenced blocks and the view renders them as code.
+   */
+  setupSteps?: string[];
 }
 
 /** A peer-to-peer message between agents (moved from agentMessageBus to avoid circular deps). */

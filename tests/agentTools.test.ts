@@ -22,7 +22,7 @@ function makeSource(overrides: Partial<AgentToolSource> = {}): AgentToolSource {
 describe("AGENT_TOOLS", () => {
   it("exposes only read-only tools", () => {
     const names = AGENT_TOOLS.map((t) => t.name).sort();
-    assert.deepEqual(names, ["find_symbol", "list_files", "read_file", "search_code"]);
+    assert.deepEqual(names, ["find_symbol", "grep", "list_files", "read_file", "search_code"]);
   });
 
   it("declares an object schema with required args for every tool", () => {
@@ -196,6 +196,104 @@ describe("find_symbol tool", () => {
   it("says so when nothing matches", async () => {
     const execute = createToolExecutor(makeSource(), ROOT);
     assert.match(await execute(call("find_symbol", { name: "Nope" })), /No symbol matching "Nope"/);
+  });
+});
+
+describe("grep tool", () => {
+  /** A source whose files live in a map; readFile of a directory throws. */
+  function grepSource(files: Record<string, string>): AgentToolSource {
+    const abs = (p: string) => path.join(ROOT, ...p.split("/"));
+    const byPath = new Map(Object.entries(files).map(([p, c]) => [abs(p), c]));
+    return makeSource({
+      readFile: async (f) => {
+        const hit = byPath.get(f);
+        if (hit === undefined) throw new Error(`ENOENT: ${f}`);
+        return hit;
+      },
+      listFiles: async () => [...byPath.keys()],
+    });
+  }
+
+  it("finds literal matches with path and line number", async () => {
+    const execute = createToolExecutor(
+      grepSource({
+        "src/a.ts": "const x = 1;\nfetchUser(id);\n",
+        "src/b.ts": "// fetchUser is called here too\nfetchUser(other);\n",
+      }),
+      ROOT
+    );
+    const out = await execute(call("grep", { pattern: "fetchUser(" }));
+    assert.match(out, /src\/a\.ts:2: fetchUser\(id\);/);
+    assert.match(out, /src\/b\.ts:2: fetchUser\(other\);/);
+    // The comment line matches "fetchUser" but not "fetchUser(" — wait, it
+    // doesn't contain the paren, so it must be absent.
+    assert.ok(!out.includes("called here too"));
+  });
+
+  it("supports regex when asked", async () => {
+    const execute = createToolExecutor(
+      grepSource({ "src/a.ts": "export function alpha() {}\nexport const beta = 1;\n" }),
+      ROOT
+    );
+    const out = await execute(call("grep", { pattern: "export (function|const)", regex: true }));
+    assert.match(out, /2 regex match\(es\)/);
+  });
+
+  it("falls back to a literal search when the regex is invalid", async () => {
+    const execute = createToolExecutor(grepSource({ "src/a.ts": "value[0] = 1;\n" }), ROOT);
+    const out = await execute(call("grep", { pattern: "value[0", regex: true }));
+    assert.match(out, /1 literal match\(es\)/);
+  });
+
+  it("greps a single file when the path is a file", async () => {
+    const execute = createToolExecutor(
+      grepSource({ "src/a.ts": "needle\n", "src/b.ts": "needle\n" }),
+      ROOT
+    );
+    const out = await execute(call("grep", { pattern: "needle", path: "src/a.ts" }));
+    assert.match(out, /src\/a\.ts:1/);
+    assert.ok(!out.includes("src/b.ts"));
+  });
+
+  it("skips vendored directories", async () => {
+    const execute = createToolExecutor(
+      grepSource({
+        "node_modules/pkg/index.js": "needle\n",
+        "src/a.ts": "needle\n",
+      }),
+      ROOT
+    );
+    const out = await execute(call("grep", { pattern: "needle" }));
+    assert.ok(out.includes("src/a.ts:1"));
+    assert.ok(!out.includes("node_modules"));
+  });
+
+  it("stops at the limit and says so", async () => {
+    const many = Array.from({ length: 40 }, (_, i) => `needle ${i}`).join("\n");
+    const execute = createToolExecutor(grepSource({ "src/a.ts": many }), ROOT);
+    const out = await execute(call("grep", { pattern: "needle", limit: 5 }));
+    assert.match(out, /5 literal match\(es\)/);
+    assert.match(out, /stopped at 5 matches/);
+  });
+
+  it("suggests alternatives when nothing matches", async () => {
+    const execute = createToolExecutor(grepSource({ "src/a.ts": "abc\n" }), ROOT);
+    const out = await execute(call("grep", { pattern: "zzz" }));
+    assert.match(out, /No literal matches for "zzz"/);
+    assert.match(out, /search_code/);
+  });
+
+  it("requires a pattern", async () => {
+    const execute = createToolExecutor(grepSource({}), ROOT);
+    assert.match(await execute(call("grep", {})), /'pattern' is required/);
+  });
+
+  it("truncates very long matching lines", async () => {
+    const long = "needle " + "x".repeat(500);
+    const execute = createToolExecutor(grepSource({ "src/a.ts": long }), ROOT);
+    const out = await execute(call("grep", { pattern: "needle" }));
+    assert.ok(out.includes("…"));
+    assert.ok(!out.includes("x".repeat(400)));
   });
 });
 
