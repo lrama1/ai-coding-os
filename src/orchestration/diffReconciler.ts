@@ -99,7 +99,12 @@ export function reconcileDiff(
 ): ReconcileResult {
   // No `before` means the agent is creating a file rather than editing one.
   if (d.before.trim() === "") {
-    return { content: d.after, mode: "create" };
+    // ...unless the file already has content, in which case the model got the
+    // project state wrong and `after` replaces everything that was there.
+    // Calling that a "create" in the audit trail hides a destructive write
+    // behind the most harmless-sounding word available.
+    const replacesExistingContent = current !== undefined && current.trim() !== "";
+    return { content: d.after, mode: replacesExistingContent ? "rewrite" : "create" };
   }
 
   if (current === undefined) {

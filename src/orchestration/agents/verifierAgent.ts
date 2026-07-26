@@ -126,6 +126,10 @@ export class VerifierAgent extends Agent {
         this.broadcast(ctx, "finding", `Verifier: self-healing could not fix all failures — ${result.summary}`);
         this.tell(ctx, "refactor", "request", "Self-healing could not fix all test failures. Please review and fix manually.");
       }
+    } else if (result.status === "skipped") {
+      // "tests passed ✅ — No language adapter detected" is a false all-clear:
+      // teammates and the user read the tick, not the sentence after it.
+      this.broadcast(ctx, "finding", `Verifier: no tests were run — ${result.summary}`);
     } else {
       this.broadcast(ctx, "info", `Verifier: tests passed ✅ — ${result.summary}`);
     }

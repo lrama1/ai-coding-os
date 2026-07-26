@@ -14,6 +14,20 @@ describe("reconcileDiff", () => {
     assert.deepEqual(r, { content: "const x = 1;\n", mode: "create" });
   });
 
+  it("calls an empty-before write over an existing file a rewrite, not a create", () => {
+    const r = reconcileDiff('{"scripts":{"build":"tsc"}}\n', diff("", '{"name":"x"}\n'));
+    assert.ok("content" in r);
+    if (!("content" in r)) return;
+    assert.equal(r.mode, "rewrite");
+  });
+
+  it("still creates when the existing file is empty", () => {
+    const r = reconcileDiff("   \n", diff("", "const x = 1;\n"));
+    assert.ok("content" in r);
+    if (!("content" in r)) return;
+    assert.equal(r.mode, "create");
+  });
+
   it("rewrites the whole file when before matches the full content", () => {
     const current = "const x = 1;\n";
     const r = reconcileDiff(current, diff(current, "const x = 2;\n"));
