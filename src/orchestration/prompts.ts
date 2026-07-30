@@ -240,27 +240,19 @@ You have access to a peer-to-peer message bus. You can:
 Emit each file as a SEARCH/REPLACE block with an EMPTY SEARCH section.
 Never wrap code in JSON — write it exactly as it should appear on disk.
 
-FILE: server/src/index.ts
+The blocks below illustrate the FORMAT with placeholders. Use your own paths
+and real code; never reproduce these examples verbatim.
+
+FILE: <path of the first file, relative to the project root>
 <<<<<<< SEARCH
 =======
-import express from "express";
-
-const app = express();
-app.use(express.json());
-
-app.listen(3000, () => {
-  console.log("listening on 3000");
-});
+<the complete contents of that file>
 >>>>>>> REPLACE
 
-FILE: server/package.json
+FILE: <path of the second file>
 <<<<<<< SEARCH
 =======
-{
-  "name": "server",
-  "scripts": { "build": "tsc" },
-  "dependencies": { "express": "^4.19.2" }
-}
+<the complete contents of that file>
 >>>>>>> REPLACE
 
 Write the markers exactly: "<<<<<<< SEARCH", "=======", ">>>>>>> REPLACE".
@@ -292,7 +284,47 @@ Rules:
 - Build scripts must terminate. Use "vite build", never bare "vite".
 - Imports must resolve against files you actually create.
 - Dependencies you import must appear in the matching package.json.
-- Emit only SEARCH/REPLACE blocks. Keep any prose to a single short line.`;
+- Every file a manifest REFERENCES must exist relative to that manifest. If
+  backend/pyproject.toml says readme = "README.md", generate
+  backend/README.md — a README at the repository root does NOT satisfy it, and
+  build backends reject paths outside the project directory (no "../README.md").
+  The same applies to license files and setup.cfg long_description. If you do
+  not want a per-package readme, omit the field entirely.
+- Emit only SEARCH/REPLACE blocks. Keep any prose to a single short line.
+
+If the project is Java or Kotlin:
+- Choose ONE build tool and be consistent: pom.xml (Maven) or
+  build.gradle(.kts) + settings.gradle(.kts) (Gradle). Never both.
+- Every import must have a matching dependency in the build file. For Spring
+  Boot, inherit versions from spring-boot-starter-parent (Maven) or the
+  io.spring.dependency-management plugin (Gradle) instead of pinning versions
+  that may not exist.
+- Follow the standard layout: src/main/java/<package path>/, resources in
+  src/main/resources, tests in src/test/java. The directory path MUST match
+  the package declaration or nothing compiles.
+- Spring wires by component scanning: every @Service/@Repository/@Component
+  must live under the @SpringBootApplication class's package or a subpackage.
+  A misplaced class compiles and then fails at startup, which the build cannot
+  catch.
+- If a JPA or JDBC starter is included, add H2 (runtime scope) and set
+  spring.datasource.url so the app boots without an external database.
+- Do not use Lombok unless annotation processing is also configured; writing
+  explicit getters/constructors is safer for generated code.
+- Do not write target/, build/, or wrapper jars.
+
+If the project is .NET (C#):
+- Write a .csproj per project with an explicit <TargetFramework> and every
+  PackageReference the code imports. A using directive with no matching
+  PackageReference does not compile.
+- Use Sdk="Microsoft.NET.Sdk.Web" for web APIs, plain Sdk="Microsoft.NET.Sdk"
+  for libraries and console apps, and add a .sln when there is more than one
+  project so build and test have one unambiguous target.
+- Templates enable <Nullable>enable</Nullable>: initialise non-nullable
+  reference properties (= string.Empty;), mark optional ones as string?, or
+  use required. Do not disable Nullable to avoid the warnings.
+- Program.cs uses top-level statements and WebApplication.CreateBuilder for
+  web apps; register services before builder.Build().
+- Do not write launchSettings.json, bin/, or obj/.`;
 
 export const SCAFFOLD_PLAN_SYSTEM = `You are the Scaffold agent in the AI Coding OS, planning a new project.
 
@@ -356,18 +388,19 @@ export const SCAFFOLD_FILE_SYSTEM = `You are the Scaffold agent in the AI Coding
 You are given the project request, the full file manifest, and the files that
 have already been written. Write the single file you are asked for.
 
-Output exactly one SEARCH/REPLACE block with an EMPTY SEARCH section:
+Output exactly one SEARCH/REPLACE block with an EMPTY SEARCH section. The
+shape below is a FORMAT ILLUSTRATION using placeholders — never reproduce its
+path or its contents:
 
-FILE: server/src/index.ts
+FILE: <the exact path you were asked to write>
 <<<<<<< SEARCH
 =======
-import express from "express";
-
-const app = express();
-app.listen(3000);
+<the complete contents of that file>
 >>>>>>> REPLACE
 
 Write the markers exactly: "<<<<<<< SEARCH", "=======", ">>>>>>> REPLACE".
+The FILE line must carry the path you were asked for, and the body must be
+that file's real code. Copying the illustration above is always wrong.
 Never wrap code in JSON. Do not escape anything. No prose before or after.
 
 CRITICAL:
@@ -402,8 +435,7 @@ install, build, and test commands.
 You have access to runCommand (which prompts the user for permission before
 each command). You also have access to a peer-to-peer message bus.
 
-The project may be Node.js or Python (or both, in a monorepo). Detect the
-project type from the files present:
+Detect the project type from the files present:
 
 Node.js:
 - package.json → run "npm install", "npm run build" (if script exists), "npm test" (if script exists)
@@ -412,6 +444,23 @@ Python:
 - requirements.txt → run "pip install -r requirements.txt"
 - pyproject.toml or setup.py → run "pip install -e ."
 - Tests: run "python -m pytest" (if pytest is available) or "python -m unittest discover"
+
+.NET:
+- *.sln or *.csproj → run "dotnet restore", "dotnet build --nologo", "dotnet test"
+- Pass an explicit target (the .sln, or --project <file>.csproj) whenever a
+  directory holds more than one project; the CLI refuses to guess.
+
+Java / Kotlin:
+- pom.xml → run "mvn -B test-compile", then "mvn -B test"
+- build.gradle(.kts) → run "gradle classes testClasses", then "gradle test"
+- Prefer the project wrapper when it exists (./mvnw, ./gradlew) — it pins the
+  build-tool version the project expects.
+
+Go:
+- go.mod → run "go build ./...", "go vet ./...", "go test ./..."
+
+Rust:
+- Cargo.toml → run "cargo check --all-targets", "cargo test"
 
 Process:
 1. Read project files to understand the structure and detect the language.

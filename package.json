@@ -90,24 +90,7 @@
         "category": "AI Coding OS"
       },
       {
-        "command": "aiCodingOS.contextToggle",
-        "title": "AI Coding OS: Toggle Context Path",
-        "category": "AI Coding OS",
-        "enablement": "view == aiCodingOS.context"
-      },
-      {
-        "command": "aiCodingOS.contextExclude",
-        "title": "Exclude from Context",
-        "category": "AI Coding OS",
-        "enablement": "viewItem == contextFolder || viewItem == contextFile"
-      },
-      {
-        "command": "aiCodingOS.contextSetAgentVisibility",
-        "title": "Set Agent Visibility…",
-        "category": "AI Coding OS",
-        "enablement": "viewItem == contextFolder"
-      },
-      {
+
         "command": "aiCodingOS.runNavigation",
         "title": "AI Coding OS: Semantic Search…",
         "category": "AI Coding OS"
@@ -152,35 +135,6 @@
         "category": "AI Coding OS"
       }
     ],
-    "menus": {
-      "view/title": [
-        {
-          "command": "aiCodingOS.openAgentConfig",
-          "when": "view == aiCodingOS.agents",
-          "group": "navigation"
-        },
-        {
-          "command": "aiCodingOS.openContextPicker",
-          "when": "view == aiCodingOS.context",
-          "group": "navigation"
-        },
-        {
-          "command": "aiCodingOS.reindexWorkspace",
-          "when": "view == aiCodingOS.indexStatus",
-          "group": "navigation"
-        }
-      ],
-      "view/item/context": [
-        {
-          "command": "aiCodingOS.contextExclude",
-          "when": "view == aiCodingOS.context && (viewItem == contextFolder || viewItem == contextFile)"
-        },
-        {
-          "command": "aiCodingOS.contextSetAgentVisibility",
-          "when": "view == aiCodingOS.context && viewItem == contextFolder"
-        }
-      ]
-    },
     "viewsContainers": {
       "activitybar": [
         {
@@ -195,41 +149,12 @@
         {
           "type": "webview",
           "id": "aiCodingOS.prompt",
-          "name": "Prompt",
-          "icon": "media/icon.svg",
-          "visibility": "visible"
-        },
-        {
-          "id": "aiCodingOS.context",
-          "name": "Context"
-        },
-        {
-          "id": "aiCodingOS.indexStatus",
-          "name": "Index Status"
-        },
-        {
-          "id": "aiCodingOS.agents",
-          "name": "Agents"
-        },
-        {
-          "type": "webview",
-          "id": "aiCodingOS.settings",
-          "name": "Settings",
+          "name": "AI Coding OS",
           "icon": "media/icon.svg",
           "visibility": "visible"
         }
       ]
     },
-    "viewsWelcome": [
-      {
-        "view": "aiCodingOS.indexStatus",
-        "contents": "Indexing not started yet. Run 'AI Coding OS: Re-index Workspace' to begin.\n[Re-index Now](command:aiCodingOS.reindexWorkspace)"
-      },
-      {
-        "view": "aiCodingOS.context",
-        "contents": "No context profile active. The entire workspace is used by default.\n[Create Profile](command:aiCodingOS.createContextProfile)"
-      }
-    ],
     "configuration": {
       "title": "AI Coding OS",
       "properties": {
@@ -386,6 +311,50 @@
           "default": 120000,
           "minimum": 1000,
           "description": "Maximum time in milliseconds for each approved runtime verification command before it is terminated."
+        },
+        "aiCodingOS.runtimeVerification.smokeRun": {
+          "type": "boolean",
+          "default": true,
+          "description": "After build and tests pass, briefly start each detected app entrypoint (dev server or API), confirm it boots and answers HTTP, then terminate it. Catches startup crashes that compile-time checks and unit tests miss."
+        },
+        "aiCodingOS.runtimeVerification.smokeRunTimeoutMs": {
+          "type": "number",
+          "default": 30000,
+          "minimum": 3000,
+          "description": "Per-app budget in milliseconds for the smoke run: time allowed for the process to start and answer before it is terminated."
+        },
+        "aiCodingOS.agents.nodeTimeoutMs": {
+          "type": "number",
+          "default": 600000,
+          "minimum": 0,
+          "description": "Deadline in milliseconds for each task graph node (worker), including its LLM calls, tool loops, and commands. A node that exceeds it fails with a timeout (its dependents are skipped and it can be retried from the Flow Graph); siblings keep running. 0 disables the per-node deadline."
+        },
+        "aiCodingOS.agents.intentRouting": {
+          "type": "boolean",
+          "default": true,
+          "description": "Classify each Auto-role prompt (question / debug / edit / new project) before routing. Unambiguous phrasings are classified instantly by heuristics; the rest use one small model call. Questions get a direct read-only answer instead of a full task graph, and pasted errors go to the Debugger."
+        },
+        "aiCodingOS.agents.allowQuestions": {
+          "type": "boolean",
+          "default": true,
+          "description": "Let agents ask clarifying questions when the answer would change the code they write. Questions appear as cards in the AI Coding OS panel (never modals, so parallel workers can ask at once) and the asking node's timeout is paused while it waits. Disable to make agents always proceed on their own judgement."
+        },
+        "aiCodingOS.agents.maxQuestionsPerRun": {
+          "type": "number",
+          "default": 3,
+          "minimum": 0,
+          "description": "How many clarifying questions one run may ask in total, shared across all parallel workers. Agents that hit the limit proceed with their own default. 0 disables questions entirely. Kept low deliberately: an unbudgeted agent turns a ten-minute generation into a twenty-question interview."
+        },
+        "aiCodingOS.agents.askOnAmbiguousFix": {
+          "type": "boolean",
+          "default": true,
+          "description": "Let the Debugger ask which approach to take when a failure has two materially different correct fixes — classically, whether the implementation is wrong or the test encodes the wrong expectation. The agent only asks when it judges the fork genuine, and proceeds with its recommendation if you do not answer."
+        },
+        "aiCodingOS.agents.questionTimeoutMs": {
+          "type": "number",
+          "default": 300000,
+          "minimum": 0,
+          "description": "How long an agent waits for an answer before proceeding with its stated default (and reporting the assumption). The waiting node's own deadline is paused for this time. 0 waits indefinitely — the run's Cancel button remains the escape hatch."
         },
         "aiCodingOS.context.maxTokens": {
           "type": "number",

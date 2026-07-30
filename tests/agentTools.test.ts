@@ -22,7 +22,7 @@ function makeSource(overrides: Partial<AgentToolSource> = {}): AgentToolSource {
 describe("AGENT_TOOLS", () => {
   it("exposes only read-only tools", () => {
     const names = AGENT_TOOLS.map((t) => t.name).sort();
-    assert.deepEqual(names, ["find_symbol", "grep", "list_files", "read_file", "search_code"]);
+    assert.deepEqual(names, ["find_symbol", "find_usages", "grep", "list_files", "read_file", "search_code"]);
   });
 
   it("declares an object schema with required args for every tool", () => {
@@ -30,6 +30,60 @@ describe("AGENT_TOOLS", () => {
       assert.equal(tool.inputSchema.type, "object", `${tool.name} schema type`);
       assert.ok(tool.description.length > 20, `${tool.name} needs a usable description`);
     }
+  });
+});
+
+describe("find_usages tool", () => {
+  const usages = {
+    callers: [
+      { from: "handleSubmit", filePath: path.join(ROOT, "src", "form.ts"), line: 42 },
+      { from: "retryPayment", filePath: path.join(ROOT, "src", "billing.ts"), line: 7 },
+    ],
+    callees: [{ to: "validate", filePath: path.join(ROOT, "src", "api.ts"), line: 12 }],
+    declarations: [{ kind: "FunctionDeclaration", filePath: path.join(ROOT, "src", "api.ts"), line: 10 }],
+  };
+
+  it("reports declarations, callers, and callees with relative paths", async () => {
+    const execute = createToolExecutor(makeSource({ findUsages: async () => usages }), ROOT);
+    const out = await execute(call("find_usages", { name: "submitOrder" }));
+    assert.match(out, /Declared \(1\)/);
+    assert.match(out, /FunctionDeclaration — src\/api\.ts:10/);
+    assert.match(out, /handleSubmit\(\) — src\/form\.ts:42/);
+    assert.match(out, /retryPayment\(\)/);
+    assert.match(out, /validate\(\) — src\/api\.ts:12/);
+  });
+
+  it("warns rather than declares safety when nothing is indexed", async () => {
+    const execute = createToolExecutor(
+      makeSource({ findUsages: async () => ({ callers: [], callees: [], declarations: [] }) }),
+      ROOT
+    );
+    const out = await execute(call("find_usages", { name: "ghost" }));
+    assert.match(out, /No indexed usages/);
+    assert.match(out, /grep/);
+  });
+
+  it("flags dynamic-call blindness when there are declarations but no callers", async () => {
+    const execute = createToolExecutor(
+      makeSource({
+        findUsages: async () => ({ callers: [], callees: [], declarations: usages.declarations }),
+      }),
+      ROOT
+    );
+    const out = await execute(call("find_usages", { name: "onClick" }));
+    assert.match(out, /Called by: nothing in the index/);
+  });
+
+  it("degrades gracefully when the host has no index", async () => {
+    const execute = createToolExecutor(makeSource(), ROOT);
+    const out = await execute(call("find_usages", { name: "anything" }));
+    assert.match(out, /not available here/);
+  });
+
+  it("requires a name", async () => {
+    const execute = createToolExecutor(makeSource({ findUsages: async () => usages }), ROOT);
+    const out = await execute(call("find_usages", {}));
+    assert.match(out, /'name' is required/);
   });
 });
 

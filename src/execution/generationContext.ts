@@ -107,3 +107,19 @@ export function formatGenerationContext(record: GenerationRecord, maxChars = 600
 export function clearGenerationRecords(): void {
   records.clear();
 }
+
+/** All records, for run-state persistence across extension-host reloads. */
+export function exportGenerationRecords(): Array<{ projectDir: string; record: GenerationRecord }> {
+  return [...records.entries()].map(([projectDir, record]) => ({ projectDir, record }));
+}
+
+/**
+ * Restore persisted records without clobbering anything recorded since
+ * activation — the live entry is always newer than the persisted one.
+ */
+export function importGenerationRecords(entries: Array<{ projectDir: string; record: GenerationRecord }>): void {
+  for (const { projectDir, record } of entries) {
+    const key = keyFor(projectDir);
+    if (!records.has(key)) records.set(key, record);
+  }
+}

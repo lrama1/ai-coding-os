@@ -1,3 +1,5 @@
+import * as fs from "fs";
+import * as path from "path";
 import * as vscode from "vscode";
 import { Agent, AgentRunContext, AgentRunResult } from "../agent";
 import { ExecutionRunner } from "../../execution/executionRunner";
@@ -5,6 +7,7 @@ import { SelfHealingLoop } from "../../execution/selfHealingLoop";
 import { TestExecutionResult } from "../../execution/types";
 import { getGenerationRecord } from "../../execution/generationContext";
 import { SPEC_CHECK_SYSTEM, buildSpecCheckPrompt, parseSpecCheckSummary } from "../planCritique";
+import { SmokeRunResult, detectSmokeTargets, formatSmokeReport, runSmokeTargets } from "../../execution/smokeRun";
 
 /**
  * VerifierAgent — verifies that a generated project actually works.
@@ -27,6 +30,7 @@ export class VerifierAgent extends Agent {
   readonly id = "verifier" as const;
 
   async run(ctx: AgentRunContext): Promise<AgentRunResult> {
+    ctx.cancellation?.throwIfCancelled();
     ctx.onProgress?.("verifying", "Verifier agent checking project…");
 
     const targetDir = ctx.targetDir ?? this.getWorkspaceRoot();
@@ -58,7 +62,7 @@ export class VerifierAgent extends Agent {
         ctx.onProgress?.("healing", "Build failed — reading compiler errors…");
         const repair = await healing.healBuild(targetDir, runtime, runCommand, (phase, message) => {
           ctx.onProgress?.(phase, message);
-        });
+        }, ctx.cancellation);
         runtime = repair.result;
         buildRepairSummary = repair.fixed
           ? `\n\n## Build repair\n- Compiler errors were fixed after ${repair.rounds} round(s).`
@@ -115,7 +119,7 @@ export class VerifierAgent extends Agent {
       ctx.onProgress?.("healing", `Tests failed (${result.failedTests} failures) — starting self-healing loop…`);
       const healResult = await healing.heal(targetDir, result, runCommand, (phase, message) => {
         ctx.onProgress?.(phase, message);
-      });
+      }, ctx.cancellation);
       result = healResult.result;
       healingSummary = healResult.appliedFix
         ? `\n\n## Self-healing\n- Rounds: ${healResult.rounds}\n- Applied fix: ${healResult.appliedFix.id}\n- Reasoning: ${healResult.appliedFix.reasoning}\n- Final result: ${result.summary}`
@@ -135,6 +139,13 @@ export class VerifierAgent extends Agent {
     } else {
       this.broadcast(ctx, "info", `Verifier: tests passed ✅ — ${result.summary}`);
     }
+
+    // Step 2.5: Smoke run — boot the app briefly and see if it lives.
+    // Compiling clean and passing tests still leaves the class of failure
+    // the user hits first: `npm run dev` crashes on startup. A failed build
+    // never reaches this line (it throws above), so the app is buildable.
+    ctx.cancellation?.throwIfCancelled();
+    const smoke = await this.runSmokeCheck(ctx, targetDir);
 
     // Step 3: Build the result text
     const lines: string[] = [
@@ -173,6 +184,10 @@ export class VerifierAgent extends Agent {
       }
     }
 
+    if (smoke && smoke.status !== "skipped") {
+      lines.push("", ...formatSmokeReport(smoke));
+    }
+
     if (healingSummary) {
       lines.push(healingSummary);
     }
@@ -184,6 +199,7 @@ export class VerifierAgent extends Agent {
     // "It compiles and the tests pass" is not the spec: a project that
     // builds cleanly but implements half the request used to pass every
     // gate. This is the only step that compares the output to the request.
+    ctx.cancellation?.throwIfCancelled();
     const specSummary = await this.checkAcceptanceCriteria(ctx, targetDir);
     if (specSummary) lines.push(specSummary);
 
@@ -191,6 +207,80 @@ export class VerifierAgent extends Agent {
     ctx.audit.log("agent", `Verifier completed (${result.status}) — ${result.summary}`);
 
     return { text };
+  }
+
+  /**
+   * Boot every detected app entrypoint, probe it, and kill it.
+   *
+   * Never throws and never blocks approval on its own — a smoke failure is
+   * reported as a finding (with the crash output) so the user and the
+   * refactor agent can see exactly what died on startup. Skipped for
+   * projects with no long-lived entrypoint (CLIs, libraries).
+   */
+  private async runSmokeCheck(ctx: AgentRunContext, targetDir: string): Promise<SmokeRunResult | undefined> {
+    const cfg = vscode.workspace.getConfiguration("aiCodingOS.runtimeVerification");
+    if (!cfg.get<boolean>("smokeRun", true)) return undefined;
+    const timeoutMs = Math.max(3000, cfg.get<number>("smokeRunTimeoutMs", 30000));
+
+    try {
+      const targets = detectSmokeTargets(targetDir, {
+        exists: (p) => fs.existsSync(p),
+        readFile: (p) => {
+          try {
+            return fs.readFileSync(p, "utf8");
+          } catch {
+            return undefined;
+          }
+        },
+        listDirs: (p) => {
+          try {
+            return fs
+              .readdirSync(p, { withFileTypes: true })
+              .filter((e) => e.isDirectory())
+              .map((e) => path.join(p, e.name));
+          } catch {
+            return [];
+          }
+        },
+        // Names only: needed for stacks whose entry manifest name varies
+        // (`Api.csproj`), where there is no fixed file to probe for.
+        listFiles: (p) => {
+          try {
+            return fs
+              .readdirSync(p, { withFileTypes: true })
+              .filter((e) => e.isFile())
+              .map((e) => e.name);
+          } catch {
+            return [];
+          }
+        },
+      });
+      if (targets.length === 0) return undefined;
+
+      ctx.onProgress?.("verifying", `Smoke run: starting ${targets.length} app(s) to confirm they boot…`);
+      const result = await runSmokeTargets(targets, {
+        timeoutMs,
+        signal: ctx.cancellation?.signal,
+        onProgress: (message) => ctx.onProgress?.("verifying", message),
+      });
+
+      if (result.status === "failed") {
+        this.broadcast(ctx, "finding", `Verifier: smoke run failed — ${result.summary}`);
+        this.tell(
+          ctx,
+          "refactor",
+          "request",
+          `The app builds and its tests pass but it does not start: ${result.summary}. Startup output is in the verifier report.`
+        );
+      } else if (result.status === "passed") {
+        this.broadcast(ctx, "info", `Verifier: smoke run passed ✅ — ${result.summary}`);
+      }
+      ctx.audit.log("agent", `Smoke run ${result.status}: ${result.summary}`);
+      return result;
+    } catch (e: any) {
+      ctx.audit.log("agent", `Smoke run errored (${e?.message ?? e}) — continuing without it`);
+      return undefined;
+    }
   }
 
   /**

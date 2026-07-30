@@ -10,6 +10,8 @@
  * filtering and formatting rules can be unit tested.
  */
 
+import { StackRegistry, stacks } from "./stackRegistry";
+
 export type DiagnosticSeverity = "error" | "warning";
 
 export interface CodeDiagnostic {
@@ -37,48 +39,41 @@ export interface DiagnosticsReport {
 }
 
 /**
- * Patterns that mean "this package is not installed" across the supported
- * stacks. Each captures the module specifier.
- */
-const MISSING_MODULE_PATTERNS: readonly RegExp[] = [
-  // TypeScript / JavaScript
-  /cannot find module ['"]([^'"]+)['"]/i,
-  // Python: import machinery and mypy
-  /no module named ['"]([^'"]+)['"]/i,
-  /cannot find implementation or library stub for module named ['"]([^'"]+)['"]/i,
-  // Go
-  /no required module provides package ([^\s;]+)/i,
-  /cannot find package ['"]?([^'"\s]+)['"]?/i,
-  // Rust
-  /use of undeclared crate or module `([^`]+)`/i,
-  /can't find crate for `([^`]+)`/i,
-];
-
-/**
  * True when an error just means "dependencies are not installed".
  *
  * A freshly scaffolded project reports `Cannot find module 'react'` for every
  * import until `npm install` runs. Feeding those to an agent sends it
  * rewriting perfectly correct imports, so they are reported separately.
  * A *relative* import that does not resolve is a real bug and is kept.
+ *
+ * The patterns come from the stack registry — each adapter declares how its
+ * toolchain words "not installed" and how to reduce a specifier to an
+ * installable package name.
  */
-export function missingDependencyName(d: CodeDiagnostic): string | undefined {
-  let specifier: string | undefined;
-  for (const pattern of MISSING_MODULE_PATTERNS) {
+export function missingDependencyName(
+  d: CodeDiagnostic,
+  registry: StackRegistry = stacks
+): string | undefined {
+  for (const { adapter, pattern } of registry.missingDependencyPatterns()) {
     const match = pattern.exec(d.message);
-    if (match) {
-      specifier = match[1];
-      break;
-    }
+    if (!match) continue;
+    const specifier = match[1];
+    if (!specifier) continue;
+    // A relative import that does not resolve is a real bug, not a missing
+    // package.
+    if (specifier.startsWith(".") || specifier.startsWith("/")) return undefined;
+    const owned = adapter.normalizeDependencyName?.(specifier);
+    if (owned) return owned;
+    return defaultDependencyName(specifier);
   }
-  if (!specifier) return undefined;
-  if (specifier.startsWith(".") || specifier.startsWith("/")) return undefined;
+  return undefined;
+}
 
-  // Go import paths are domain-qualified and name the module as written.
-  if (specifier.includes(".") && /^[a-z0-9-]+(\.[a-z0-9-]+)+\//i.test(specifier)) return specifier;
-  // Python submodules: "package.module" → "package"
-  if (specifier.includes(".") && !specifier.includes("/")) return specifier.split(".")[0];
-  // Scoped packages and subpaths: "@scope/pkg/sub" → "@scope/pkg", "a/b" → "a"
+/**
+ * Fallback specifier→package reduction: scoped packages and subpaths.
+ * "@scope/pkg/sub" → "@scope/pkg", "a/b" → "a".
+ */
+function defaultDependencyName(specifier: string): string {
   const parts = specifier.split("/");
   return specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
 }
@@ -92,7 +87,10 @@ function dedupeKey(d: CodeDiagnostic): string {
  * Keep only the diagnostics worth a repair pass: errors, deduped, and not
  * caused by uninstalled dependencies.
  */
-export function filterRepairable(diagnostics: CodeDiagnostic[]): {
+export function filterRepairable(
+  diagnostics: CodeDiagnostic[],
+  registry: StackRegistry = stacks
+): {
   repairable: CodeDiagnostic[];
   missingDependencies: string[];
 } {
@@ -102,7 +100,7 @@ export function filterRepairable(diagnostics: CodeDiagnostic[]): {
 
   for (const d of diagnostics) {
     if (d.severity !== "error") continue;
-    const dep = missingDependencyName(d);
+    const dep = missingDependencyName(d, registry);
     if (dep) {
       missing.add(dep);
       continue;

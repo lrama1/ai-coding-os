@@ -6,6 +6,7 @@ import { TsAstParser } from "../ast/tsAstParser";
 import { SymbolTable } from "./symbolTable";
 import { EmbeddingsIndex } from "./embeddingsIndex";
 import { GraphStore } from "./graphStore";
+import { stacks } from "../execution/stackRegistry";
 
 /**
  * ProjectIndex — per-project index shard stored under
@@ -37,18 +38,15 @@ export class ProjectIndex implements IDisposable {
    * Directory names that should always be excluded from indexing.
    * Used by both the walk() function and the file watcher's refreshFile().
    * Keeping this as a class property so refreshFile can access it.
+   *
+   * Per-stack build/vendor directories come from the stack registry, so a
+   * new language brings its own (Maven's `target`, .NET's `obj`) without an
+   * edit here. The rest are stack-independent.
    */
   static readonly EXCLUDED_DIRS = new Set([
-    // JS/TS
-    "node_modules", ".npm", ".next", ".nuxt",
-    // Python
-    "__pycache__", ".venv", "venv", "env", ".env", ".tox",
-    ".pytest_cache", ".mypy_cache", ".ruff_cache", "site-packages",
-    ".eggs", ".python-version",
-    // Go
-    "vendor",
-    // Rust
-    "target",
+    ...stacks.excludedDirNames(),
+    // Toolchain dirs no adapter owns
+    ".npm", ".nuxt", "env", ".env", ".tox", ".python-version",
     // General build/output
     ".git", "out", "dist", "build", ".ai-coding", "bin", "obj",
     // IDE / tools
@@ -146,20 +144,15 @@ export class ProjectIndex implements IDisposable {
     return parts.some((p) => this.excludedDirNames.has(p));
   }
 
+  /**
+   * Indexable extensions come from the stack registry (each adapter declares
+   * its source extensions) plus the common config/doc set. A new stack is
+   * indexed as soon as its adapter is registered.
+   */
+  private static readonly INDEXABLE_EXTENSIONS = new Set(stacks.indexableExtensions());
+
   private isIndexable(filePath: string): boolean {
-    const ext = path.extname(filePath).toLowerCase();
-    return [
-      // TypeScript / JavaScript
-      ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json",
-      // Python
-      ".py", ".pyi", ".pyw",
-      // Go
-      ".go",
-      // Rust
-      ".rs",
-      // Config / docs (lightweight, useful for context)
-      ".md", ".yaml", ".yml", ".toml", ".ini", ".env",
-    ].includes(ext);
+    return ProjectIndex.INDEXABLE_EXTENSIONS.has(path.extname(filePath).toLowerCase());
   }
 
   private async indexFile(filePath: string): Promise<void> {

@@ -131,6 +131,12 @@ export function buildSetupSteps(files: GeneratedFileInfo[]): NextStep[] {
     }
   }
 
+  // ── .NET solutions and projects ──
+  steps.push(...dotnetSteps(files));
+
+  // ── JVM (Maven / Gradle) ──
+  steps.push(...javaSteps(files));
+
   // ── .env files the user must fill in ──
   const envExamples = files.filter((f) => /(^|\/)\.env(\.example|\.sample|\.template)?$/.test(f.path.replace(/\\/g, "/")));
   for (const env of envExamples) {
@@ -150,6 +156,130 @@ export function buildSetupSteps(files: GeneratedFileInfo[]): NextStep[] {
     }
   }
 
+  return steps;
+}
+
+/**
+ * Setup and run steps for a generated .NET project.
+ *
+ * A solution absorbs its projects: `dotnet restore`/`run` at the solution
+ * level covers every project, so listing each one separately would just be
+ * noise. The run step targets the WEB project specifically — `dotnet run` in
+ * a solution directory with several projects fails with "found more than one
+ * project", which reads like a generation bug when it is only ambiguity.
+ *
+ * The required SDK version is named because a machine with .NET 8 installed
+ * cannot build a net9.0 project, and the resulting NETSDK1045 message is not
+ * obviously an environment problem to someone new to the stack.
+ */
+function dotnetSteps(files: GeneratedFileInfo[]): NextStep[] {
+  const projectFiles = files.filter((f) => /\.(cs|fs|vb)proj$/i.test(f.path));
+  if (projectFiles.length === 0) return [];
+
+  const solution = files.find((f) => /\.sln$/i.test(f.path));
+  const webProject = projectFiles.find((f) => /Sdk\s*=\s*"Microsoft\.NET\.Sdk\.Web"/i.test(f.content ?? ""));
+  const testProject = projectFiles.find(
+    (f) => /tests?\./i.test(nameOf(f.path)) || /Microsoft\.NET\.Test\.Sdk|xunit|NUnit|MSTest/i.test(f.content ?? "")
+  );
+
+  // Target framework, e.g. "net9.0" → the SDK the user must have.
+  const framework = projectFiles
+    .map((f) => f.content?.match(/<TargetFramework>\s*(net[\d.]+)\s*<\/TargetFramework>/i)?.[1])
+    .find((v): v is string => !!v);
+
+  const restoreTarget = solution ? ` ${solution.path.replace(/\\/g, "/")}` : "";
+  const commands = [`dotnet restore${restoreTarget}`, `dotnet build${restoreTarget} --nologo`];
+  if (webProject) {
+    commands.push(`dotnet run --project ${webProject.path.replace(/\\/g, "/")}`);
+  }
+
+  const steps: NextStep[] = [
+    {
+      text:
+        `.NET ${solution ? "solution" : "project"}: restore packages, build, then run` +
+        (framework ? ` (needs the ${framework.replace(/^net/, ".NET ")} SDK — check with \`dotnet --list-sdks\`)` : "") +
+        ":",
+      cwd: ".",
+      commands,
+    },
+  ];
+
+  if (testProject) {
+    steps.push({
+      text: "Run the .NET test suite:",
+      cwd: ".",
+      commands: [`dotnet test${restoreTarget}`],
+    });
+  }
+  return steps;
+}
+
+/**
+ * Setup and run steps for a generated JVM project.
+ *
+ * Two things a newcomer needs told explicitly:
+ *  1. Which JDK. A machine with JDK 17 cannot build a release-21 project, and
+ *     "invalid target release: 21" does not read as an environment problem.
+ *  2. Whether to use the wrapper. `./mvnw` and `./gradlew` pin the build-tool
+ *     version; recommending bare `mvn` when a wrapper exists invites a
+ *     version mismatch that looks like a code error.
+ */
+function javaSteps(files: GeneratedFileInfo[]): NextStep[] {
+  const pom = files.find((f) => nameOf(f.path) === "pom.xml" && dirOf(f.path) === ".")
+    ?? files.find((f) => nameOf(f.path) === "pom.xml");
+  const gradleBuild = files.find((f) => /^build\.gradle(\.kts)?$/.test(nameOf(f.path)));
+  if (!pom && !gradleBuild) return [];
+
+  const isMaven = !!pom;
+  const manifest = pom ?? gradleBuild!;
+  const content = manifest.content ?? "";
+
+  // The wrapper is only usable if it was actually generated.
+  const hasWrapper = files.some((f) => {
+    const name = nameOf(f.path);
+    return isMaven ? /^mvnw(\.cmd)?$/.test(name) : /^gradlew(\.bat)?$/.test(name);
+  });
+  const tool = isMaven
+    ? (hasWrapper ? "./mvnw" : "mvn")
+    : (hasWrapper ? "./gradlew" : "gradle");
+
+  const javaVersion =
+    content.match(/<java\.version>\s*([\d.]+)\s*<\/java\.version>/i)?.[1] ??
+    content.match(/<maven\.compiler\.release>\s*([\d.]+)\s*<\/maven\.compiler\.release>/i)?.[1] ??
+    content.match(/JavaVersion\.VERSION_([\d_]+)/)?.[1]?.replace(/_/g, ".") ??
+    content.match(/languageVersion\s*=\s*JavaLanguageVersion\.of\((\d+)\)/)?.[1] ??
+    content.match(/sourceCompatibility\s*=\s*['"]?([\d.]+)/)?.[1];
+
+  // Gradle declares Spring Boot by PLUGIN ID (`org.springframework.boot`),
+  // which has no hyphen — matching only "spring-boot" misses every Gradle
+  // project and downgrades it to a plain `gradle build`.
+  const isSpringBoot = /spring-boot|org\.springframework\.boot/i.test(content);
+  const runCommand = isSpringBoot
+    ? (isMaven ? `${tool} spring-boot:run` : `${tool} bootRun`)
+    : (isMaven ? `${tool} package` : `${tool} build`);
+
+  const steps: NextStep[] = [
+    {
+      text:
+        `${isSpringBoot ? "Spring Boot" : "JVM"} app (${isMaven ? "Maven" : "Gradle"}): build then run` +
+        (javaVersion ? ` — needs JDK ${javaVersion} or newer (check with \`java -version\`)` : "") +
+        (hasWrapper ? ". The wrapper pins the build-tool version, so prefer it over a system install" : "") +
+        ":",
+      cwd: ".",
+      commands: [
+        isMaven ? `${tool} -B test-compile` : `${tool} classes testClasses`,
+        runCommand,
+      ],
+    },
+  ];
+
+  if (/junit|spring-boot-starter-test|testng|testImplementation/i.test(content)) {
+    steps.push({
+      text: "Run the JVM test suite:",
+      cwd: ".",
+      commands: [isMaven ? `${tool} -B test` : `${tool} test`],
+    });
+  }
   return steps;
 }
 

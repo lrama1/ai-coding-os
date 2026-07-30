@@ -18,6 +18,7 @@ export function FlowGraphView() {
   const [nodes, setNodes] = React.useState<TaskGraphNode[]>([]);
   const [messages, setMessages] = React.useState<AgentMessage[]>([]);
   const [setupSteps, setSetupSteps] = React.useState<string[]>([]);
+  const [runId, setRunId] = React.useState<string | undefined>();
   const [selectedNodeId, setSelectedNodeId] = React.useState<string | undefined>();
 
   React.useEffect(() => {
@@ -31,6 +32,7 @@ export function FlowGraphView() {
         break;
       case "flow-graph-state":
         setNodes(msg.snapshot.graph.nodes);
+        setRunId(msg.snapshot.runId);
         setMessages(msg.snapshot.messages);
         setSetupSteps(msg.snapshot.setupSteps ?? []);
         setSelectedNodeId(undefined);
@@ -46,9 +48,24 @@ export function FlowGraphView() {
     [nodes, messages]
   );
   const selectedNode = nodes.find((node) => node.id === selectedNodeId);
+  const activeRun = nodes.some(
+    (node) => node.status === "pending" || node.status === "running" || node.status === "waiting"
+  );
+  const cancelRun = () => {
+    if (runId) vscode?.postMessage({ type: "cancel-run", runId });
+  };
 
   return (
     <div style={{ width: "100%", height: "100vh", background: "var(--vscode-editor-background, #0d1117)" }}>
+      {activeRun && (
+        <button
+          onClick={cancelRun}
+          title="Stop the current AI Coding OS run"
+          style={{ position: "absolute", top: 12, right: 16, zIndex: 50, padding: "9px 14px", borderRadius: 4, border: "1px solid #ff7b72", background: "#d73a49", color: "#fff", fontWeight: 700, cursor: "pointer" }}
+        >
+          ■ Cancel Run
+        </button>
+      )}
       <WorkflowNextSteps nodes={nodes} setupSteps={setupSteps} />
       {nodes.length === 0 && <FlowLoadingBanner />}
       <ReactFlow
@@ -71,6 +88,7 @@ export function FlowGraphView() {
           nodeColor={(n) => {
             const status = n.data?.status;
             if (status === "running") return "#f0a020";
+            if (status === "waiting") return "#a855f7";
             if (status === "done") return "#2ea043";
             if (status === "failed") return "#d73a49";
             return "#444";
@@ -80,7 +98,18 @@ export function FlowGraphView() {
         />
         <Legend />
       </ReactFlow>
-      {selectedNode && <NodeInspector node={selectedNode} nodes={nodes} onClose={() => setSelectedNodeId(undefined)} />}
+      {selectedNode && (
+        <NodeInspector
+          node={selectedNode}
+          nodes={nodes}
+          onClose={() => setSelectedNodeId(undefined)}
+          onRetry={
+            runId && (selectedNode.status === "failed" || selectedNode.status === "skipped") && !activeRun
+              ? () => vscode?.postMessage({ type: "retry-node", runId, nodeId: selectedNode.id })
+              : undefined
+          }
+        />
+      )}
     </div>
   );
 }
@@ -116,12 +145,14 @@ const AgentNode = ({ data }: { data: any }) => {
   const statusColors: Record<string, string> = {
     pending: "#6b6b6b",
     running: "#f0a020",
+    // Distinct from running: this worker is blocked on a human, not working.
+    waiting: "#a855f7",
     done: "#2ea043",
     failed: "#d73a49",
     skipped: "#8b949e",
   };
   const color = statusColors[data.status] ?? "#6b6b6b";
-  const isRunning = data.status === "running";
+  const isRunning = data.status === "running" || data.status === "waiting";
 
   return (
     <div
@@ -153,10 +184,13 @@ const AgentNode = ({ data }: { data: any }) => {
             flexShrink: 0,
           }}
         >
-          {data.status}
+          {data.status === "waiting" ? "? needs input" : data.status}
         </span>
       </div>
       <div style={{ fontSize: "10px", opacity: 0.6, marginTop: 2 }}>{data.agentId}</div>
+      {data.status === "waiting" && (
+        <div style={{ fontSize: 9, color: "#d8b4fe", marginTop: 3 }}>Answer in the AI Coding OS panel</div>
+      )}
       <Handle type="source" position={Position.Bottom} style={{ background: color, width: 8, height: 8 }} />
     </div>
   );
@@ -204,7 +238,7 @@ function Legend() {
 }
 
 /** Click inspector for node status, scopes, and captured execution errors. */
-function NodeInspector({ node, nodes, onClose }: { node: TaskGraphNode; nodes: TaskGraphNode[]; onClose: () => void }) {
+function NodeInspector({ node, nodes, onClose, onRetry }: { node: TaskGraphNode; nodes: TaskGraphNode[]; onClose: () => void; onRetry?: () => void }) {
   const hasFailure = node.status === "failed" || node.status === "skipped";
   const errorText = hasFailure
     ? node.logs.slice(-3).join("\n") || "No error detail was recorded."
@@ -237,9 +271,20 @@ function NodeInspector({ node, nodes, onClose }: { node: TaskGraphNode; nodes: T
         </div>
         <button onClick={onClose} title="Close node details" style={{ padding: "1px 6px" }}>×</button>
       </div>
-      <div style={{ marginTop: 10 }}>
-        <strong>Status: </strong>
-        <span style={{ color: hasFailure ? "#f85149" : "#2ea043", textTransform: "uppercase" }}>{node.status}</span>
+      <div style={{ marginTop: 10, display: "flex", alignItems: "center", gap: 10 }}>
+        <span>
+          <strong>Status: </strong>
+          <span style={{ color: hasFailure ? "#f85149" : "#2ea043", textTransform: "uppercase" }}>{node.status}</span>
+        </span>
+        {onRetry && (
+          <button
+            onClick={onRetry}
+            title="Re-run this node and everything downstream of it. Completed nodes keep their results."
+            style={{ padding: "3px 10px", borderRadius: 3, border: "1px solid #2ea043", background: "#238636", color: "#fff", fontWeight: 600, cursor: "pointer" }}
+          >
+            ↻ Retry from here
+          </button>
+        )}
       </div>
       {node.dependsOn && node.dependsOn.length > 0 && (
         <div style={{ marginTop: 8 }}><strong>Depends on:</strong> {node.dependsOn.join(", ")}</div>

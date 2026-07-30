@@ -1,7 +1,8 @@
 import * as React from "react";
 import { useVsCodeApi, useHostMessages } from "../useVsCodeApi";
 import { StepText } from "../components/StepText";
-import type { HostMessage, WebviewMessage, IndexStatus, CatalogAgentDefinition, CatalogAgentId, ContextProfile, FileCreation, DiffEntry, TaskGraph } from "../../../shared/types";
+import { QuestionCard } from "../components/QuestionCard";
+import type { HostMessage, WebviewMessage, IndexStatus, CatalogAgentDefinition, CatalogAgentId, ContextProfile, FileCreation, DiffEntry, TaskGraph, ChatSession, SessionSummary, AgentQuestion } from "../../../shared/types";
 
 interface HistoryEntry {
   id: string;
@@ -18,6 +19,12 @@ interface HistoryEntry {
   nextSteps?: string[];
 }
 
+function newSessionId(): string {
+  return typeof crypto.randomUUID === "function"
+    ? `session-${crypto.randomUUID()}`
+    : `session-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 export function MainView() {
   const vscode = useVsCodeApi();
   const [prompt, setPrompt] = React.useState("");
@@ -28,7 +35,16 @@ export function MainView() {
   const [selectedProfile, setSelectedProfile] = React.useState<string>("");
   const [progress, setProgress] = React.useState<string>("");
   const [history, setHistory] = React.useState<HistoryEntry[]>([]);
+  const [sessions, setSessions] = React.useState<SessionSummary[]>([]);
+  const [showSessions, setShowSessions] = React.useState(false);
+  const [questions, setQuestions] = React.useState<AgentQuestion[]>([]);
   const currentRunId = React.useRef<string | undefined>();
+  // The conversation's identity, stable across turns and restarts.
+  const sessionId = React.useRef<string>(newSessionId());
+  const sessionCreatedAt = React.useRef<number>(Date.now());
+  // A restore must not immediately re-save what it just loaded, and the
+  // first render must not persist an empty session over a real one.
+  const suppressSave = React.useRef(true);
 
   React.useEffect(() => {
     vscode?.postMessage({ type: "webview-ready" });
@@ -36,7 +52,39 @@ export function MainView() {
     vscode?.postMessage({ type: "request-agents" });
     vscode?.postMessage({ type: "request-roles" });
     vscode?.postMessage({ type: "request-context-profiles" });
+    vscode?.postMessage({ type: "request-sessions" });
   }, [vscode]);
+
+  /**
+   * Persist the transcript host-side after every change. The webview is the
+   * source of truth for the conversation; the host just stores what it is
+   * told, which avoids reconciling per-turn deltas against React state.
+   */
+  React.useEffect(() => {
+    if (suppressSave.current) {
+      suppressSave.current = false;
+      return;
+    }
+    if (history.length === 0) return;
+    const session: ChatSession = {
+      id: sessionId.current,
+      title: "",
+      createdAt: sessionCreatedAt.current,
+      updatedAt: Date.now(),
+      turns: history.map((h) => ({
+        id: h.id,
+        prompt: h.prompt,
+        agentId: h.agentId,
+        timestamp: h.timestamp,
+        status: h.status,
+        result: h.result,
+        summary: h.summary,
+        nextSteps: h.nextSteps,
+        error: h.error,
+      })),
+    };
+    vscode?.postMessage({ type: "save-session", session });
+  }, [history, vscode]);
 
   /**
    * Forward a log line to the host, which appends it to the VS Code
@@ -100,6 +148,7 @@ export function MainView() {
         }
         // Clear the prompt textarea after a successful run
         setPrompt("");
+        if (resultRunId === currentRunId.current) currentRunId.current = undefined;
         break;
       }
       case "error": {
@@ -115,6 +164,39 @@ export function MainView() {
             )
           );
         }
+        if (errorRunId === currentRunId.current) currentRunId.current = undefined;
+        break;
+      }
+      case "sessions": {
+        setSessions(msg.sessions);
+        break;
+      }
+      case "pending-questions": {
+        setQuestions(msg.questions);
+        for (const q of msg.questions) addLog(`Question from ${q.askedBy}: ${q.question}`);
+        break;
+      }
+      case "session-restored": {
+        // Replacing the transcript must not echo straight back as a save.
+        suppressSave.current = true;
+        sessionId.current = msg.session.id;
+        sessionCreatedAt.current = msg.session.createdAt;
+        setHistory(
+          msg.session.turns.map((t) => ({
+            id: t.id,
+            prompt: t.prompt,
+            agentId: t.agentId,
+            timestamp: t.timestamp,
+            status: t.status,
+            result: t.result,
+            summary: t.summary,
+            nextSteps: t.nextSteps,
+            error: t.error,
+          }))
+        );
+        setProgress("");
+        setShowSessions(false);
+        addLog(`Restored conversation "${msg.session.title}" (${msg.session.turns.length} turn(s)).`);
         break;
       }
       case "info": {
@@ -161,8 +243,36 @@ export function MainView() {
     vscode?.postMessage(msg);
   }
 
-  function clearHistory() {
+  /**
+   * Start a fresh conversation. The previous one stays on disk (reachable
+   * from the History picker) — "Clear" used to destroy it outright, which
+   * is the wrong default now that transcripts are durable.
+   */
+  function startNewSession() {
+    suppressSave.current = true;
+    sessionId.current = newSessionId();
+    sessionCreatedAt.current = Date.now();
     setHistory([]);
+    setProgress("");
+    setShowSessions(false);
+    vscode?.postMessage({ type: "request-sessions" });
+  }
+
+  function loadSession(id: string) {
+    vscode?.postMessage({ type: "load-session", sessionId: id });
+  }
+
+  function deleteSession(id: string) {
+    vscode?.postMessage({ type: "delete-session", sessionId: id });
+    if (id === sessionId.current) startNewSession();
+  }
+
+  function cancelRun() {
+    const runId = currentRunId.current;
+    if (!runId || !progress) return;
+    setProgress("Cancelling…");
+    addLog(`Cancellation requested for ${runId}.`);
+    vscode?.postMessage({ type: "cancel-run", runId });
   }
 
   return (
@@ -182,12 +292,77 @@ export function MainView() {
         </div>
       </header>
 
+      {/* Session controls — conversations persist across restarts */}
+      <section className="row" style={{ gap: 6, alignItems: "center" }}>
+        <button
+          onClick={startNewSession}
+          className="log-btn"
+          title="Start a new conversation (the current one is kept in History)"
+          disabled={!!progress}
+        >
+          + New Chat
+        </button>
+        <button
+          onClick={() => {
+            setShowSessions((v) => !v);
+            vscode?.postMessage({ type: "request-sessions" });
+          }}
+          className="log-btn"
+          title="Reopen a previous conversation"
+        >
+          History ({sessions.length})
+        </button>
+      </section>
+
+      {showSessions && (
+        <section className="history">
+          <div className="history-header">
+            <span className="history-title">Previous conversations</span>
+            <button onClick={() => setShowSessions(false)} className="log-btn" title="Close">×</button>
+          </div>
+          <div className="history-list">
+            {sessions.length === 0 && <div className="muted" style={{ padding: 6, fontSize: 11 }}>No saved conversations yet.</div>}
+            {sessions.map((s) => (
+              <div
+                key={s.id}
+                style={{
+                  display: "flex",
+                  gap: 6,
+                  alignItems: "center",
+                  padding: "4px 6px",
+                  borderBottom: "1px solid var(--vscode-panel-border, #30363d)",
+                  background: s.id === sessionId.current ? "var(--vscode-list-activeSelectionBackground, #04395e)" : undefined,
+                }}
+              >
+                <button
+                  onClick={() => loadSession(s.id)}
+                  className="log-btn"
+                  style={{ flex: 1, textAlign: "left", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                  title={`${s.turnCount} turn(s) · ${new Date(s.updatedAt).toLocaleString()}`}
+                >
+                  {s.title || "Untitled"}
+                </button>
+                <span className="muted" style={{ fontSize: 10, flexShrink: 0 }}>{s.turnCount}</span>
+                <button
+                  onClick={() => deleteSession(s.id)}
+                  className="log-btn"
+                  title="Delete this conversation"
+                  style={{ flexShrink: 0 }}
+                >
+                  🗑
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* Conversation history (Copilot-style) */}
       {history.length > 0 && (
         <section className="history">
           <div className="history-header">
             <span className="history-title">Conversation ({history.length})</span>
-            <button onClick={clearHistory} className="log-btn" title="Clear history">Clear</button>
+            <button onClick={startNewSession} className="log-btn" title="Start a new conversation" disabled={!!progress}>New</button>
           </div>
           <div className="history-list">
             {history.map((h) => (
@@ -198,6 +373,28 @@ export function MainView() {
               />
             ))}
           </div>
+        </section>
+      )}
+
+      {/* Outstanding agent questions — stacked, so two workers asking at
+          once are both answerable, in any order. Placed directly above the
+          prompt box: the eye already goes there, and answering is the same
+          gesture as typing. */}
+      {questions.length > 0 && (
+        <section style={{ marginBottom: 10 }}>
+          {questions.length > 1 && (
+            <div className="muted" style={{ fontSize: 11, marginBottom: 4 }}>
+              {questions.length} agents are waiting on you
+            </div>
+          )}
+          {questions.map((q) => (
+            <QuestionCard
+              key={q.id}
+              question={q}
+              onAnswer={(value) => vscode?.postMessage({ type: "answer-question", questionId: q.id, value })}
+              onDefer={() => vscode?.postMessage({ type: "defer-question", questionId: q.id })}
+            />
+          ))}
         </section>
       )}
 
@@ -239,6 +436,15 @@ export function MainView() {
         />
         <div className="prompt-actions">
           <span className="muted" style={{ fontSize: 10 }}>Ctrl+Enter to run</span>
+          {progress && (
+            <button
+              onClick={cancelRun}
+              style={{ background: "var(--vscode-testing-iconFailed, #d73a49)", color: "#fff", fontWeight: 700 }}
+              title="Stop the current AI Coding OS run"
+            >
+              ■ Cancel Run
+            </button>
+          )}
           <button onClick={run} disabled={!prompt.trim() || !!progress}>
             {progress ? "Running…" : "Run"}
           </button>

@@ -527,6 +527,27 @@ function stripJsonComments(text: string): string {
 }
 
 /**
+ * Detect content copied from a prompt's format illustration.
+ *
+ * Two shapes: the angle-bracket placeholders the prompts now use, and the
+ * concrete express snippet older prompts used as an example (which real
+ * generations were observed to echo verbatim). Deliberately strict — only
+ * flags content that is ENTIRELY the illustration, since a real file may
+ * legitimately contain an `app.listen(3000)` line of its own.
+ */
+function findPlaceholderEcho(content: string): string | undefined {
+  const trimmed = content.trim();
+  if (/^<[^>\n]{4,80}>$/.test(trimmed)) {
+    return `the answer was the format placeholder "${trimmed}", not the file's contents`;
+  }
+  const compact = trimmed.replace(/\s+/g, " ");
+  if (compact === 'import express from "express"; const app = express(); app.listen(3000);') {
+    return "the answer was the example block from the prompt, not the requested file";
+  }
+  return undefined;
+}
+
+/**
  * Catch a file that is obviously not what its path promises.
  *
  * Returns a description of the problem, or undefined when the file looks
@@ -535,6 +556,13 @@ function stripJsonComments(text: string): string {
  */
 export function validateGeneratedContent(path: string, content: string): string | undefined {
   if (content.trim() === "") return "the file was empty";
+
+  // A model that loses the instruction (long prompt, buried request) falls
+  // back to copying the format illustration out of the system prompt. That
+  // reads as a valid block, so without this check it would be written to disk
+  // as the project's real code.
+  const placeholder = findPlaceholderEcho(content);
+  if (placeholder) return placeholder;
 
   const name = comparablePath(path).split("/").pop() ?? "";
   if (!name.toLowerCase().endsWith(".json")) return undefined;

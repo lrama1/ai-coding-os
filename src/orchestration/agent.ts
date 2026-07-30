@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
-import { AgentConfig, AgentId, AgentInstance, CatalogAgentId, DiffEntry, FileCreation, ModelConfig, TaskGraph } from "../shared/types";
+import { AgentConfig, AgentId, AgentInstance, AgentQuestion, CatalogAgentId, DiffEntry, FileCreation, ModelConfig, QuestionAnswer, QuestionChoice, TaskGraph } from "../shared/types";
+import { formatAnswerForPrompt } from "./questionBroker";
 import { ToolRouter } from "./toolRouter";
 import { LlmClientFactory } from "../llm/llmClient";
 import { ModelRouter } from "../llm/modelRouter";
@@ -13,6 +14,7 @@ import { buildHistoryBlock } from "./historyBudget";
 import { AGENT_TOOLS, createToolExecutor, TOOL_USE_RULES } from "./agentTools";
 import { editorStateBoost, formatEditorState, hasEditorSignal } from "../context/editorState";
 import { collectEditorState } from "../context/editorStateCollector";
+import { RunCancellation, isRunCancelledError, raceWithCancellation } from "./cancellation";
 
 /**
  * AgentRunContext — everything an agent needs to execute a single task.
@@ -45,12 +47,44 @@ export interface AgentRunContext {
   roleId?: CatalogAgentId;
   /** Runtime scoped identity for this task graph node. */
   instance?: AgentInstance;
+  /** Shared run-level stop signal. Cancellation is cooperative and prevents retries. */
+  cancellation?: RunCancellation;
+  /**
+   * Ask the user a clarifying question. Resolves with their answer, with
+   * the agent's default if they defer or do not answer in time, and never
+   * rejects — an unanswered question must not fail the node.
+   *
+   * Absent when questions are disabled, the run is over budget, or the
+   * caller has no UI to ask through: agents MUST handle undefined by
+   * proceeding with their own best judgement.
+   */
+  askUser?: (request: AskUserRequest) => Promise<QuestionAnswer>;
+  /**
+   * Ids of project decisions the user already settled on the setup form.
+   * Agents must not re-ask these — the answers are already in the prompt.
+   */
+  settledDecisions?: Set<string>;
   /**
    * Conversation history — previous user prompts and agent responses.
    * Used to give the agent context when the user refers to something
    * from a previous turn (e.g. "I'm still getting the same error").
    */
   conversationHistory?: ConversationTurn[];
+}
+
+/** What an agent needs to supply to ask the user something. */
+export interface AskUserRequest {
+  question: string;
+  /** Why the answer matters — shown under the question. */
+  detail?: string;
+  choices: QuestionChoice[];
+  /** Accept a typed answer as well as the choices. Default true. */
+  allowFreeform?: boolean;
+  /**
+   * What to assume when the user defers or does not answer. Required: a
+   * question with no default can stall a run, which is never acceptable.
+   */
+  defaultAnswer: string;
 }
 
 /** A single turn in the conversation history. */
@@ -110,24 +144,30 @@ export abstract class Agent {
   protected async complete(
     ctx: AgentRunContext,
     systemPrompt: string,
-    userPrompt: string
+    userPrompt: string,
+    opts: { noHistory?: boolean } = {}
   ): Promise<string> {
+    ctx.cancellation?.throwIfCancelled();
     const modelConfig = await this.resolveModel(ctx);
     const client = await ctx.llmFactory.getClient(modelConfig);
     ctx.onProgress?.("llm", `Calling ${modelConfig.provider}/${modelConfig.modelId}…`);
     // Prepend conversation history to the user prompt so the agent has
-    // context from previous turns (e.g. "I'm still getting the same error")
-    const fullUserPrompt = this.buildPromptWithHistory(ctx, userPrompt);
+    // context from previous turns (e.g. "I'm still getting the same error").
+    // Callers that are self-contained opt out: see `noHistory`.
+    const fullUserPrompt = opts.noHistory ? userPrompt : this.buildPromptWithHistory(ctx, userPrompt);
     const fullSystemPrompt = await this.withProjectConventions(ctx, systemPrompt);
     try {
       // Use completeWithSystem when available so the system prompt is sent
       // as a separate system message (better instruction following)
-      const result = client.completeWithSystem
-        ? await client.completeWithSystem(fullSystemPrompt, fullUserPrompt, modelConfig)
-        : await client.complete(`${fullSystemPrompt}\n\n---\n\n${fullUserPrompt}`, modelConfig);
+      const signal = ctx.cancellation?.signal;
+      const completion = client.completeWithSystem
+        ? client.completeWithSystem(fullSystemPrompt, fullUserPrompt, modelConfig, signal)
+        : client.complete(`${fullSystemPrompt}\n\n---\n\n${fullUserPrompt}`, modelConfig, undefined, signal);
+      const result = await raceWithCancellation(completion, ctx.cancellation);
       ctx.audit.log("model", `LLM call succeeded for ${this.id} (${result.length} chars)`);
       return result;
     } catch (e: any) {
+      if (isRunCancelledError(e)) throw e;
       const msg = e?.message ?? String(e);
       ctx.audit.log("model", `LLM call FAILED for ${this.id}: ${msg}`);
       throw new Error(`LLM call failed for agent "${this.id}": ${msg}`);
@@ -150,6 +190,7 @@ export abstract class Agent {
     systemPrompt: string,
     userPrompt: string
   ): Promise<string> {
+    ctx.cancellation?.throwIfCancelled();
     const cfg = vscode.workspace.getConfiguration("aiCodingOS.tools");
     if (!cfg.get<boolean>("enabled", true)) {
       return this.complete(ctx, systemPrompt, userPrompt);
@@ -170,6 +211,7 @@ export abstract class Agent {
         listFiles: (d) => ctx.tools.listFiles(d),
         searchSemantic: (q, k) => ctx.tools.searchSemantic(q, k),
         searchSymbols: (n, l) => ctx.tools.searchSymbols(n, l),
+        findUsages: (n, l) => ctx.tools.findUsages(n, l),
       },
       root,
       (name, detail) => ctx.onProgress?.("tool", `${name}: ${detail}`)
@@ -185,13 +227,14 @@ export abstract class Agent {
     ctx.onProgress?.("llm", `Calling ${modelConfig.provider}/${modelConfig.modelId}…`);
 
     try {
-      const result = await client.completeWithTools(
+      const result = await raceWithCancellation(client.completeWithTools(
         fullSystemPrompt,
         fullUserPrompt,
         {
           tools: AGENT_TOOLS,
           execute,
           maxTurns,
+          signal: ctx.cancellation?.signal,
           onTurn: ({ turn, calls }) => {
             if (calls.length > 0) {
               ctx.audit.log(
@@ -202,7 +245,7 @@ export abstract class Agent {
           },
         },
         modelConfig
-      );
+      ), ctx.cancellation);
 
       ctx.audit.log(
         "model",
@@ -218,6 +261,7 @@ export abstract class Agent {
       return result.text;
     } catch (e: any) {
       const msg = e?.message ?? String(e);
+      if (isRunCancelledError(e)) throw e;
       // A provider rejecting the tool schema should not cost the user a whole
       // run. Retry once without tools; if that also fails, the error is real.
       ctx.audit.log("model", `Tool loop FAILED for ${this.id}: ${msg} — retrying without tools`);
@@ -242,11 +286,11 @@ export abstract class Agent {
     systemPrompt: string,
     userPrompt: string,
     parse: (text: string) => T[],
-    opts: { useTools?: boolean } = {}
+    opts: { useTools?: boolean; noHistory?: boolean } = {}
   ): Promise<{ text: string; parsed: T[] }> {
     const run = (prompt: string) =>
       opts.useTools === false
-        ? this.complete(ctx, systemPrompt, prompt)
+        ? this.complete(ctx, systemPrompt, prompt, { noHistory: opts.noHistory })
         : this.completeWithTools(ctx, systemPrompt, prompt);
 
     const text = await run(userPrompt);
@@ -474,5 +518,38 @@ export abstract class Agent {
     if (msgs.length === 0) return "";
     const lines = msgs.map((m) => `[${m.fromInstanceId ?? m.from} → ${m.toInstanceId ?? m.to}] ${m.kind}: ${m.text}`);
     return `## Peer agent messages\n${lines.join("\n")}\n\n---\n\n`;
+  }
+
+  /**
+   * Ask the user a clarifying question and get prompt-ready text back.
+   *
+   * Returns "" when questions are unavailable (disabled, over budget, or no
+   * UI), so the caller can always inline the result unconditionally and
+   * proceed on its own judgement when nothing came back.
+   *
+   * The returned text LABELS a defaulted or timed-out answer as an
+   * assumption rather than presenting it as the user's decision — an agent
+   * must never report a choice the user did not make.
+   */
+  protected async askUserForPromptText(ctx: AgentRunContext, request: AskUserRequest): Promise<string> {
+    if (!ctx.askUser) return "";
+    try {
+      const answer = await ctx.askUser(request);
+      const question: AgentQuestion = {
+        id: answer.questionId,
+        runId: "",
+        askedBy: ctx.instance?.displayName ?? ctx.selfId,
+        question: request.question,
+        choices: request.choices,
+        allowFreeform: request.allowFreeform !== false,
+        defaultAnswer: request.defaultAnswer,
+        askedAt: Date.now(),
+      };
+      return `${formatAnswerForPrompt(question, answer)}\n\n`;
+    } catch (e: any) {
+      // Asking must never fail a node.
+      ctx.audit.log("agent", `Question failed for ${this.id} (${e?.message ?? e}); proceeding without an answer`);
+      return "";
+    }
   }
 }

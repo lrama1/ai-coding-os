@@ -1,6 +1,17 @@
 import * as fs from "fs";
 import * as path from "path";
-import { LanguageAdapter, RunTestOptions, TestExecutionResult, StackTrace, TestCase } from "./types";
+import {
+  DiagnosticRule,
+  LanguageAdapter,
+  RunTestOptions,
+  StackCommand,
+  TestExecutionResult,
+  StackTrace,
+  TestCase,
+} from "./types";
+
+/** go build/vet: "./main.go:6:2: undefined: fmt.Printz" */
+const GO_LINE = /^(.+?\.go):(\d+):(\d+):\s*(.*)$/;
 
 /**
  * GoAdapter — runs tests for Go projects using `go test`.
@@ -12,6 +23,10 @@ import { LanguageAdapter, RunTestOptions, TestExecutionResult, StackTrace, TestC
  */
 export class GoAdapter implements LanguageAdapter {
   readonly language = "go";
+  readonly tier = "executed" as const;
+  readonly projectMarkers = ["go.mod"] as const;
+  readonly indexableExtensions = [".go"] as const;
+  readonly excludedDirNames = ["vendor"] as const;
 
   async detectEnvironment(cwd: string): Promise<number> {
     const goModPath = path.join(cwd, "go.mod");
@@ -19,6 +34,52 @@ export class GoAdapter implements LanguageAdapter {
     // Check for .go files in subdirectories (no go.mod — GOPATH mode)
     if (this.hasGoFiles(cwd)) return 0.3;
     return 0;
+  }
+
+  /**
+   * `go build ./...` compiles every package without leaving binaries in the
+   * source tree, and `go vet` catches what compiles but is still wrong.
+   * Relying on `go test` to do this only works once tests exist, which is
+   * never true for a freshly generated project.
+   */
+  buildRuntimeCommands(): StackCommand[] {
+    return [
+      { command: "go", args: ["build", "./..."] },
+      { command: "go", args: ["vet", "./..."] },
+    ];
+  }
+
+  diagnosticRules(): DiagnosticRule[] {
+    return [
+      {
+        source: "go",
+        priority: 30,
+        match: (line) => {
+          const m = line.match(GO_LINE);
+          if (!m) return undefined;
+          return {
+            filePath: m[1].trim(),
+            line: Number(m[2]),
+            column: Number(m[3]),
+            severity: "error",
+            message: m[4].trim(),
+          };
+        },
+      },
+    ];
+  }
+
+  missingDependencyPatterns(): RegExp[] {
+    return [
+      /no required module provides package ([^\s;]+)/i,
+      /cannot find package ['"]?([^'"\s]+)['"]?/i,
+    ];
+  }
+
+  /** Go import paths are domain-qualified and name the module as written. */
+  normalizeDependencyName(specifier: string): string | undefined {
+    if (specifier.includes(".") && /^[a-z0-9-]+(\.[a-z0-9-]+)+\//i.test(specifier)) return specifier;
+    return undefined;
   }
 
   buildTestCommand(opts: RunTestOptions): { command: string; args: string[] } {

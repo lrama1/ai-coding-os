@@ -1,5 +1,36 @@
 import { TaskGraph, TaskGraphNode } from "../shared/types";
 import { AuditLog } from "./auditLog";
+import { RunCancellation, RunCancelledError } from "./cancellation";
+
+/**
+ * Reset a failed/skipped node — and everything downstream of it that failed
+ * or was skipped — back to pending so the executor re-runs exactly that
+ * subtree. Done nodes are left alone: their outputs are prior work the
+ * retry builds on. Returns the ids that were reset (empty = not retryable).
+ */
+export function resetForRetry(graph: TaskGraph, nodeId: string): string[] {
+  const target = graph.nodes.find((n) => n.id === nodeId);
+  if (!target || (target.status !== "failed" && target.status !== "skipped")) return [];
+  const reset = new Set<string>([nodeId]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const node of graph.nodes) {
+      if (reset.has(node.id)) continue;
+      if (node.status !== "failed" && node.status !== "skipped") continue;
+      if ((node.dependsOn ?? []).some((dep) => reset.has(dep))) {
+        reset.add(node.id);
+        changed = true;
+      }
+    }
+  }
+  for (const node of graph.nodes) {
+    if (!reset.has(node.id)) continue;
+    node.status = "pending";
+    node.logs.push("retry requested by user");
+  }
+  return [...reset];
+}
 
 /**
  * TaskGraphExecutor — schedules and runs TaskGraph nodes.
@@ -23,14 +54,26 @@ export class TaskGraphExecutor {
 
   async execute(
     graph: TaskGraph,
-    runNode: (node: TaskGraphNode) => Promise<void>
+    runNode: (node: TaskGraphNode) => Promise<void>,
+    cancellation?: RunCancellation
   ): Promise<void> {
-    const pending = new Map<string, TaskGraphNode>(graph.nodes.map((n) => [n.id, n]));
+    // Nodes already "done" are treated as completed work — this is what
+    // makes retry-from-a-failed-node possible without re-running (and
+    // re-paying for) the successful part of the graph. Failed/skipped
+    // nodes not reset by the caller keep blocking their dependents.
+    const pending = new Map<string, TaskGraphNode>();
     const completed = new Set<string>();
     const failed = new Set<string>();
     const skipped = new Set<string>();
+    for (const node of graph.nodes) {
+      if (node.status === "done") completed.add(node.id);
+      else if (node.status === "failed") failed.add(node.id);
+      else if (node.status === "skipped") skipped.add(node.id);
+      else pending.set(node.id, node);
+    }
 
     while (pending.size > 0) {
+      cancellation?.throwIfCancelled();
       // A node must never run when an upstream dependency failed or was
       // skipped. Mark it skipped with a visible reason, then allow that
       // state to propagate to its own dependents on the next iteration.
@@ -66,6 +109,7 @@ export class TaskGraphExecutor {
       // Run all ready nodes in parallel
       await Promise.all(
         ready.map(async (node) => {
+          cancellation?.throwIfCancelled();
           node.status = "running";
           this.onNodeUpdate?.(node);
           try {
@@ -73,6 +117,7 @@ export class TaskGraphExecutor {
             node.status = "done";
             completed.add(node.id);
           } catch (e: any) {
+            if (e instanceof RunCancelledError) throw e;
             node.status = "failed";
             const errMsg = String(e?.message ?? e);
             node.logs.push(errMsg);

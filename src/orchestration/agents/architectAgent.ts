@@ -1,4 +1,5 @@
 import { Agent, AgentRunContext, AgentRunResult } from "../agent";
+import { openDecisions } from "../projectDecisions";
 import { AgentDomain, CatalogAgentId, TaskGraph, WorkerAgentId } from "../../shared/types";
 import { ARCHITECT_PLAN_SYSTEM, ARCHITECT_SYSTEM, buildArchitectUserPrompt } from "../prompts";
 
@@ -24,12 +25,19 @@ export class ArchitectAgent extends Agent {
     ctx.audit.log("agent", `Architect: building context summary…`);
     const contextSummary = await this.buildContextSummary(ctx);
     ctx.audit.log("agent", `Architect: context summary ready (${contextSummary.length} chars), calling LLM…`);
+    // Plan time is the cheapest possible moment to settle an unknown that
+    // would otherwise be guessed and then healed: one question here beats a
+    // remediation round, an approval cycle, and a re-verification later.
+    const clarifications = await this.clarifyBeforePlanning(ctx);
     ctx.onProgress?.("planning", "Architect calling LLM…");
     const peerMessages = this.formatPeerMessages(ctx);
     const targetHint = ctx.targetDir
       ? `\n\nNEW PROJECT TARGET: ${ctx.targetDir}\nCreate the requested project only under this separate target folder, not in the currently open workspace.`
       : "";
-    const userPrompt = buildArchitectUserPrompt(`${peerMessages}${ctx.prompt}`, `${contextSummary}${targetHint}`);
+    const userPrompt = buildArchitectUserPrompt(
+      `${peerMessages}${clarifications}${ctx.prompt}`,
+      `${contextSummary}${targetHint}`
+    );
     const text = await this.complete(ctx, ARCHITECT_SYSTEM, userPrompt);
 
     // Log the raw LLM response for debugging (truncated to 500 chars)
@@ -47,6 +55,39 @@ export class ArchitectAgent extends Agent {
     }
 
     return { text, taskGraph };
+  }
+
+  /**
+   * Ask about the decisions that shape a whole generated project, when the
+   * request left them open.
+   *
+   * Deliberately narrow: only for NEW projects (ctx.targetDir is set), only
+   * where the request is genuinely silent, and only for choices that change
+   * the code rather than confirm it. Every question carries a default, so a
+   * user who ignores the panel gets exactly today's behaviour.
+   */
+  private async clarifyBeforePlanning(ctx: AgentRunContext): Promise<string> {
+    if (!ctx.askUser || !ctx.targetDir) return "";
+    // Normally the setup form has already settled these, so this loop does
+    // nothing. It matters for the paths that skip the form: a scaffold node
+    // reached without one, or a run the form did not cover.
+    const open = openDecisions(ctx.prompt).filter((d) => !ctx.settledDecisions?.has(d.id));
+    if (open.length === 0) return "";
+
+    const parts: string[] = [];
+    for (const decision of open) {
+      parts.push(
+        await this.askUserForPromptText(ctx, {
+          question: decision.question,
+          detail: decision.detail,
+          choices: decision.choices,
+          defaultAnswer: decision.defaultAnswer,
+        })
+      );
+    }
+    const text = parts.filter(Boolean).join("");
+    if (text) ctx.audit.log("agent", `Architect resolved ${parts.filter(Boolean).length} clarification(s) before planning`);
+    return text ? `## Decisions already settled with the user\n${text}\n---\n\n` : "";
   }
 
   private async buildContextSummary(ctx: AgentRunContext): Promise<string> {
