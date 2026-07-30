@@ -1,6 +1,32 @@
 import * as fs from "fs";
 import * as path from "path";
-import { LanguageAdapter, RunTestOptions, TestExecutionResult, StackTrace, TestCase } from "./types";
+import {
+  DiagnosticRule,
+  LanguageAdapter,
+  RunTestOptions,
+  RuntimeCommandContext,
+  StackCommand,
+  StackFs,
+  TestExecutionResult,
+  StackTrace,
+  TestCase,
+} from "./types";
+import { detectPackageManager } from "./packageManager";
+
+/**
+ * tsc: "src/db.ts(3,21): error TS2307: Cannot find module 'sqlite3'."
+ *
+ * The code group is NOT a loose `[A-Z]+\d+`: MSBuild uses the identical
+ * "file(line,col): error CODE: message" shape for C#, so a permissive code
+ * pattern made this rule claim `CS1002` lines and report them as `tsc`
+ * diagnostics in a .NET project. Either a TS-prefixed code (what tsc emits,
+ * including vue-tsc) or a JS/TS source file is required.
+ */
+const TSC_PAREN = /^(.+?)\((\d+),(\d+)\)\s*:\s*(error|warning)\s+([A-Z]+\d+)\s*:\s*(.*)$/;
+/** tsc pretty: "src/db.ts:3:21 - error TS2307: Cannot find module 'sqlite3'." */
+const TSC_COLON = /^(.+?):(\d+):(\d+)\s+-\s+(error|warning)\s+([A-Z]+\d+)\s*:\s*(.*)$/;
+/** Extensions tsc reports on, for when the diagnostic code is not TS-prefixed. */
+const TS_SOURCE_EXTENSION = /\.(?:[cm]?tsx?|[cm]?jsx?|vue|svelte)$/i;
 
 /**
  * TypeScriptAdapter — runs tests for TypeScript/JavaScript projects.
@@ -14,6 +40,15 @@ import { LanguageAdapter, RunTestOptions, TestExecutionResult, StackTrace, TestC
  */
 export class TypeScriptAdapter implements LanguageAdapter {
   readonly language = "typescript";
+  /**
+   * The only "verified" stack: staged files get a real pre-approval
+   * typecheck via ts-morph's in-memory FS (shadowTypecheck.ts) and full
+   * AST/symbol/call-graph indexing.
+   */
+  readonly tier = "verified" as const;
+  readonly projectMarkers = ["package.json"] as const;
+  readonly indexableExtensions = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"] as const;
+  readonly excludedDirNames = ["node_modules", "dist", "build", "out", ".next", "coverage"] as const;
 
   async detectEnvironment(cwd: string): Promise<number> {
     // Check for package.json with vitest/jest
@@ -69,6 +104,139 @@ export class TypeScriptAdapter implements LanguageAdapter {
 
     // Fallback: parse stdout text
     return this.parseTextOutput(stdout, stderr, exitCode, durationMs);
+  }
+
+  /**
+   * Install (when the manifest changed), then the finite build/typecheck.
+   *
+   * Package-manager detection is NOT lockfile-only: a freshly generated
+   * project has no lockfile, and installing a pnpm workspace with npm leaves
+   * every member without node_modules (npm does not read
+   * pnpm-workspace.yaml).
+   */
+  buildRuntimeCommands(ctx: RuntimeCommandContext): StackCommand[] {
+    const { cwd, installDependencies, fs: sfs } = ctx;
+    const pkg = readJson(sfs, path.join(cwd, "package.json"));
+    if (!pkg) return [];
+    const packageManager = detectPackageManager(cwd, sfs);
+    const commands: StackCommand[] = [];
+    if (installDependencies && this.needsInstall(cwd)) {
+      commands.push({ command: packageManager, args: ["install"] });
+    }
+    if (pkg.scripts?.build && this.isFiniteBuildScript(pkg.scripts.build)) {
+      commands.push({ command: packageManager, args: ["run", "build"] });
+    } else if (pkg.scripts?.typecheck) {
+      commands.push({ command: packageManager, args: ["run", "typecheck"] });
+    } else {
+      const entry = ["server.js", "index.js", "src/index.js"].find((file) => sfs.exists(path.join(cwd, file)));
+      if (entry) commands.push({ command: "node", args: ["--check", entry] });
+    }
+    return commands;
+  }
+
+  installCommand(cwd: string, sfs: StackFs): StackCommand {
+    return { command: detectPackageManager(cwd, sfs), args: ["install"] };
+  }
+
+  /**
+   * A package.json alone is not enough to justify running `npm test`.
+   * Generated workspace roots often carry only `workspaces` metadata and no
+   * runner; that is "no tests", not a failure that should start healing.
+   */
+  hasRunnableTests(cwd: string, sfs: StackFs): boolean {
+    const pkg = readJson(sfs, path.join(cwd, "package.json"));
+    if (!pkg) return false;
+    const dependencies = { ...pkg.dependencies, ...pkg.devDependencies };
+    const testScript = pkg.scripts?.test;
+    return !!(
+      dependencies.vitest ||
+      dependencies.jest ||
+      dependencies["@jest/core"] ||
+      (typeof testScript === "string" && testScript.trim() && !/no test specified/i.test(testScript))
+    );
+  }
+
+  diagnosticRules(): DiagnosticRule[] {
+    return [
+      {
+        source: "tsc",
+        // Before the generic single-line matchers: a tsc pretty-format line
+        // also satisfies looser "file:line:col: message" shapes.
+        priority: 10,
+        joinsIndentedContinuations: true,
+        match: (line) => {
+          const m = line.match(TSC_PAREN) ?? line.match(TSC_COLON);
+          if (!m) return undefined;
+          const [, filePath, lineNo, colNo, severity, code, message] = m;
+          const filtered = filePath.trim();
+          // "npm error ... error TS..." prose is not a file path.
+          if (filtered === "" || filtered.includes(" error ")) return undefined;
+          // Decline another compiler's identically-shaped output (MSBuild
+          // emits "Program.cs(12,34): error CS0246: …"). Claiming it would
+          // label C# errors as tsc and hand them to the wrong repair advice.
+          if (!code.startsWith("TS") && !TS_SOURCE_EXTENSION.test(filtered)) return undefined;
+          return {
+            filePath: filtered,
+            line: Number(lineNo),
+            column: Number(colNo),
+            severity: severity.toLowerCase() === "warning" ? "warning" : "error",
+            message: message.trim(),
+            code,
+          };
+        },
+      },
+    ];
+  }
+
+  missingDependencyPatterns(): RegExp[] {
+    return [/cannot find module ['"]([^'"]+)['"]/i];
+  }
+
+  /**
+   * True when dependencies have to be installed before the build can succeed.
+   *
+   * Checking only for a missing node_modules means install runs once and
+   * never again — wrong the moment an agent adds a dependency: package.json
+   * gains "@mui/material", nothing installs it, and every following build
+   * fails with "Cannot find module" no matter how often the code is
+   * repaired. Comparing timestamps catches the edit.
+   */
+  private needsInstall(cwd: string): boolean {
+    const manifest = path.join(cwd, "package.json");
+    if (!fs.existsSync(manifest)) return false;
+    // A workspace member's dependencies are usually hoisted to the repo
+    // root, so accept an installed tree at this level or above it.
+    let dir = cwd;
+    for (let depth = 0; depth < 4; depth++) {
+      const modules = path.join(dir, "node_modules");
+      if (fs.existsSync(modules)) {
+        try {
+          return fs.statSync(manifest).mtimeMs > fs.statSync(modules).mtimeMs;
+        } catch {
+          return true;
+        }
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    return true;
+  }
+
+  /**
+   * Reject build scripts that plainly launch a long-lived development
+   * server. A generated project occasionally labels `vite`, `next dev`, or a
+   * watch command as "build"; the verifier must never wait on those.
+   */
+  private isFiniteBuildScript(script: unknown): script is string {
+    if (typeof script !== "string") return false;
+    const normalized = script.toLowerCase();
+    return !(
+      /(^|[;&|]\s*)vite(\s|$)/.test(normalized) ||
+      /\b(next|nuxt|astro)\s+dev\b/.test(normalized) ||
+      /\b(tsx|nodemon)\s+watch\b/.test(normalized) ||
+      /(^|\s)--watch(\s|$)/.test(normalized)
+    );
   }
 
   /** Detect whether the project uses vitest or jest. */
@@ -292,5 +460,16 @@ export class TypeScriptAdapter implements LanguageAdapter {
       });
     }
     return { message, errorType, frames, raw };
+  }
+}
+
+/** Read and parse a JSON manifest, tolerating any read/parse failure. */
+function readJson(sfs: StackFs, filePath: string): any | undefined {
+  const raw = sfs.readFile(filePath);
+  if (raw === undefined) return undefined;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
   }
 }

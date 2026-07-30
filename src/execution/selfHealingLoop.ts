@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import * as path from "path";
 import { ExecutionRunner } from "./executionRunner";
-import { RuntimeCheckResult, TestExecutionResult } from "./types";
+import { RuntimeCheckResult, StackCommand, StackFs, TestExecutionResult } from "./types";
 import { detectEnvironmentProblem, diagnosticFiles, parseBuildDiagnostics, parseNpmWorkspaceLocation } from "./buildDiagnostics";
 import { detectPackageManager } from "./packageManager";
 import { CodeDiagnostic, buildDiagnosticsReport, filterRepairable } from "./diagnosticsReport";
@@ -19,6 +19,9 @@ import {
 } from "../orchestration/editBlocks";
 import { DiffEntry, FileCreation } from "../shared/types";
 import { formatGenerationContext, getGenerationRecord } from "./generationContext";
+import { RunCancellation } from "../orchestration/cancellation";
+import { getFailurePatternStore } from "./failurePatternRegistry";
+import { signatureFor } from "./failurePatterns";
 
 /**
  * SelfHealingLoop — the "Self-Healing" differentiator.
@@ -80,6 +83,38 @@ export class SelfHealingLoop {
   ) {}
 
   /**
+   * The dependency-install command for whatever stack owns `cwd`.
+   *
+   * Build repair reaches for this when a failure is environmental (nothing
+   * was ever installed). It must come from the detected adapter: `npm
+   * install` in a .NET project fails for a reason that has nothing to do
+   * with the problem, and the loop would then stop on the wrong evidence.
+   */
+  private async resolveInstallCommand(cwd: string): Promise<StackCommand | undefined> {
+    const nodeFs = require("fs") as typeof import("fs");
+    const shim: StackFs = {
+      exists: (p) => nodeFs.existsSync(p),
+      readFile: (p) => {
+        try {
+          return nodeFs.readFileSync(p, "utf8");
+        } catch {
+          return undefined;
+        }
+      },
+    };
+    const adapter = await this.runner.detectAdapter(cwd);
+    const fromAdapter = adapter?.installCommand?.(cwd, shim);
+    if (fromAdapter) return fromAdapter;
+    // A JavaScript project is the one case where an install is worth trying
+    // even without an adapter opinion, because a workspace member may have
+    // no manifest of its own.
+    if (shim.exists(require("path").join(cwd, "package.json"))) {
+      return { command: detectPackageManager(cwd, shim), args: ["install"] };
+    }
+    return undefined;
+  }
+
+  /**
    * Run the self-healing loop.
    *
    * @param cwd Project directory
@@ -92,7 +127,8 @@ export class SelfHealingLoop {
     cwd: string,
     initialResult: TestExecutionResult,
     runCommand: (command: string, args: string[], cwd: string) => Promise<{ exitCode: number; stdout: string; stderr: string }>,
-    onProgress?: (phase: string, message: string) => void
+    onProgress?: (phase: string, message: string) => void,
+    cancellation?: RunCancellation
   ): Promise<{ result: TestExecutionResult; appliedFix?: CandidateFix; rounds: number }> {
     let currentResult = initialResult;
     let appliedFix: CandidateFix | undefined;
@@ -102,6 +138,7 @@ export class SelfHealingLoop {
     );
 
     for (let round = 0; round < maxRounds; round++) {
+      cancellation?.throwIfCancelled();
       if (currentResult.status === "passed") {
         onProgress?.("healing", `Tests passed after round ${round} ✅`);
         break;
@@ -110,7 +147,7 @@ export class SelfHealingLoop {
       onProgress?.("healing", `Round ${round + 1}/${maxRounds}: generating ${CANDIDATES_PER_ROUND} candidate fixes…`);
 
       // Generate candidate fixes via LLM
-      const candidates = await this.generateCandidates(cwd, currentResult, round + 1);
+      const candidates = await this.generateCandidates(cwd, currentResult, round + 1, cancellation?.signal);
       if (candidates.length === 0) {
         onProgress?.("healing", `Round ${round + 1}: no candidates generated — stopping`);
         break;
@@ -124,6 +161,7 @@ export class SelfHealingLoop {
       const testedCandidates: CandidateFix[] = [];
       let appliedAnything = false;
       for (const candidate of candidates) {
+        cancellation?.throwIfCancelled();
         try {
           const outcome = await this.applyFix(candidate, cwd);
           if (outcome.applied === 0) {
@@ -176,6 +214,7 @@ export class SelfHealingLoop {
         // Re-apply the winning fix permanently
         await this.applyFix(winner, cwd);
         appliedFix = winner;
+        this.recordHealingLesson(initialResult, winner);
         currentResult = winner.testResult!;
         break;
       }
@@ -196,6 +235,37 @@ export class SelfHealingLoop {
   }
 
   /**
+   * Persist what this healing round learned, keyed by error class.
+   *
+   * Only successful fixes are recorded — a failed repair is not a lesson.
+   * The trigger is the error type/message head (stable across projects);
+   * the remedy is the candidate's own reasoning, which the model wrote
+   * while looking at the actual fix.
+   */
+  private recordHealingLesson(failure: TestExecutionResult, winner: CandidateFix): void {
+    try {
+      const errorClass = failure.errorType ?? failure.stackTraces[0]?.errorType;
+      const message = failure.stackTraces[0]?.message ?? "";
+      if (!errorClass || !winner.reasoning || winner.reasoning.length < 12) return;
+      // Generic assertion failures are project-specific; remembering "the
+      // expected value was wrong" helps nobody. Only structural error
+      // classes carry across projects.
+      if (/^assert/i.test(errorClass)) return;
+      const trigger = message.slice(0, 80).trim();
+      getFailurePatternStore().recordLesson({
+        id: signatureFor(`${errorClass}-${trigger.slice(0, 30) || "generic"}`),
+        triggers: [errorClass, ...(trigger.length >= 12 ? [trigger] : [])],
+        problem: `${errorClass}: ${trigger || "runtime/test failure"}`,
+        remedy: winner.reasoning.slice(0, 300),
+        appliesTo: ["testRepair"],
+      });
+      this.audit.log("agent", `Failure-pattern memory: recorded lesson for ${errorClass}`);
+    } catch {
+      // Learning must never break healing.
+    }
+  }
+
+  /**
    * Repair a failing build.
    *
    * Compile errors were previously fatal: the verifier ran `npm run build`,
@@ -212,7 +282,8 @@ export class SelfHealingLoop {
     cwd: string,
     initial: RuntimeCheckResult,
     runCommand: (command: string, args: string[], cwd: string) => Promise<{ exitCode: number; stdout: string; stderr: string }>,
-    onProgress?: (phase: string, message: string) => void
+    onProgress?: (phase: string, message: string) => void,
+    cancellation?: RunCancellation
   ): Promise<{ result: RuntimeCheckResult; rounds: number; fixed: boolean }> {
     const cfg = vscode.workspace.getConfiguration("aiCodingOS.agents");
     const maxRounds = Math.max(0, cfg.get<number>("maxRecoveryAttempts", 3));
@@ -221,6 +292,7 @@ export class SelfHealingLoop {
     let previousKeys: Set<string> | undefined;
 
     for (let round = 0; round < maxRounds; round++) {
+      cancellation?.throwIfCancelled();
       const output = `${current.stdout}\n${current.stderr}`;
       // A generous cap: the count drives the "is this improving?" check, and a
       // cap low enough to saturate makes every round look identical.
@@ -259,28 +331,28 @@ export class SelfHealingLoop {
         // repeating the install will not either.
         const env = round === 0 ? detectEnvironmentProblem(output) : undefined;
         if (env) {
-          const pm = detectPackageManager(cwd, {
-            exists: (p) => require("fs").existsSync(p),
-            readFile: (p) => {
-              try {
-                return require("fs").readFileSync(p, "utf8");
-              } catch {
-                return undefined;
-              }
-            },
-          });
-          this.audit.log("agent", `Build repair: environment problem (${env.detail}); running ${pm} install at the workspace root`);
-          onProgress?.("healing", `Build failed on the environment, not the code (${env.detail}) — running ${pm} install…`);
-          const install = await runCommand(pm, ["install"], cwd);
+          // The install command belongs to the STACK: running `npm install`
+          // in a .NET or Python project would fail for a reason unrelated to
+          // the actual problem.
+          const installStep = await this.resolveInstallCommand(cwd);
+          if (!installStep) {
+            onProgress?.("healing", `Build failed on the environment (${env.detail}) but no install command is known for this project — stopping`);
+            this.audit.log("agent", `Build repair: environment problem (${env.detail}) with no known install command`);
+            break;
+          }
+          const label = `${installStep.command} ${installStep.args.join(" ")}`.trim();
+          this.audit.log("agent", `Build repair: environment problem (${env.detail}); running ${label} at the project root`);
+          onProgress?.("healing", `Build failed on the environment, not the code (${env.detail}) — running ${label}…`);
+          const install = await runCommand(installStep.command, installStep.args, cwd);
           if (install.exitCode !== 0) {
-            onProgress?.("healing", `${pm} install failed — stopping`);
-            this.audit.log("agent", `Build repair: ${pm} install failed (${install.stderr.slice(-500)})`);
+            onProgress?.("healing", `${label} failed — stopping`);
+            this.audit.log("agent", `Build repair: ${label} failed (${install.stderr.slice(-500)})`);
             break;
           }
           onProgress?.("healing", "Dependencies installed — re-running build…");
           const next = await this.runner.runRuntimeChecks(cwd, runCommand);
           if (next.status !== "failed") {
-            this.audit.log("agent", `Build repair: fixed by ${pm} install (environment, not code)`);
+            this.audit.log("agent", `Build repair: fixed by ${label} (environment, not code)`);
             onProgress?.("healing", "Build fixed by installing dependencies ✅");
             return { result: next, rounds: round + 1, fixed: true };
           }
@@ -308,7 +380,7 @@ export class SelfHealingLoop {
         `Round ${round + 1}/${maxRounds}: repairing ${repairable.length} compiler error(s)…`
       );
 
-      const candidate = await this.generateBuildFix(buildRoot, repairable, missingDependencies, round + 1);
+      const candidate = await this.generateBuildFix(buildRoot, repairable, missingDependencies, round + 1, cancellation?.signal);
       if (!candidate) {
         onProgress?.("healing", `Round ${round + 1}: no fix proposed — stopping`);
         break;
@@ -335,6 +407,7 @@ export class SelfHealingLoop {
       if (next.status !== "failed") {
         this.audit.log("agent", `Build repair: build fixed after ${round + 1} round(s)`);
         onProgress?.("healing", `Build fixed after ${round + 1} round(s) ✅`);
+        this.recordBuildLesson(repairable, missingDependencies);
         return { result: next, rounds: round + 1, fixed: true };
       }
 
@@ -377,12 +450,51 @@ export class SelfHealingLoop {
     return { result: current, rounds: maxRounds, fixed: false };
   }
 
+  /**
+   * Persist which compiler-error classes were successfully repaired.
+   * Codes (TS2307, E0308…) are stable across projects; a code the repairer
+   * has beaten before is worth flagging to the scaffolder that causes it.
+   */
+  private recordBuildLesson(repaired: CodeDiagnostic[], missingDependencies: string[]): void {
+    try {
+      if (missingDependencies.length > 0) {
+        getFailurePatternStore().recordLesson({
+          id: "missing-manifest-dependency",
+          triggers: ["Cannot find module", "TS2307", "ModuleNotFoundError"],
+          problem: "Generated code imported packages that were never declared in the dependency manifest.",
+          remedy: "Declare every imported external package in the manifest at generation time (plus @types/* for JS-only packages in TypeScript).",
+          appliesTo: ["scaffold", "buildRepair"],
+        });
+      }
+      // The most frequent diagnostic code in the repaired set is the class signal.
+      const codes = new Map<string, number>();
+      for (const d of repaired) {
+        if (d.code) codes.set(String(d.code), (codes.get(String(d.code)) ?? 0) + 1);
+      }
+      const top = [...codes.entries()].sort((a, b) => b[1] - a[1])[0];
+      if (top && top[1] >= 3) {
+        const [code, count] = top;
+        const example = repaired.find((d) => String(d.code) === code);
+        getFailurePatternStore().recordLesson({
+          id: signatureFor(`build-${code}`),
+          triggers: [code],
+          problem: `Freshly generated projects repeatedly fail compilation with ${code} (e.g. \"${(example?.message ?? "").slice(0, 90)}\").`,
+          remedy: `Guard against ${code} at generation time — this class has needed ${count} repairs in a single build before.`,
+          appliesTo: ["scaffold"],
+        });
+      }
+    } catch {
+      // Learning must never break healing.
+    }
+  }
+
   /** Ask for one minimal fix for the current compiler errors. */
   private async generateBuildFix(
     buildRoot: string,
     repairable: CodeDiagnostic[],
     missingDependencies: string[],
-    round: number
+    round: number,
+    signal?: AbortSignal
   ): Promise<CandidateFix | undefined> {
     const { config: modelConfig } = await this.modelRouter.resolveDefault();
     const client = await this.llmFactory.getClient(modelConfig);
@@ -395,6 +507,11 @@ export class SelfHealingLoop {
     // the manifest says which side is right.
     const generation = getGenerationRecord(buildRoot);
     const generationSection = generation ? `${formatGenerationContext(generation)}\n\n---\n\n` : "";
+    // Lessons from previous runs that match THIS failure output — the store
+    // has seen "vite is not recognized" before and knows it's an install
+    // problem, not a code problem.
+    const knownPatterns = getFailurePatternStore().promptSection("buildRepair", report.text);
+    const patternSection = knownPatterns ? `${knownPatterns}\n\n---\n\n` : "";
 
     const dependencyNote =
       missingDependencies.length > 0
@@ -408,7 +525,7 @@ export class SelfHealingLoop {
           `a published package, it belongs in the tsconfig "paths" mapping, not in the manifest.`
         : "";
 
-    const prompt = `${generationSection}Round ${round}: the project fails to compile. Fix the errors below.
+    const prompt = `${generationSection}${patternSection}Round ${round}: the project fails to compile. Fix the errors below.
 
 ${report.text}${dependencyNote}
 
@@ -448,8 +565,8 @@ the corrected lines
     try {
       const send = async (userPrompt: string): Promise<string> =>
         client.completeWithSystem
-          ? await client.completeWithSystem(BUILD_REPAIR_SYSTEM, userPrompt, modelConfig)
-          : await client.complete(`${BUILD_REPAIR_SYSTEM}\n\n---\n\n${userPrompt}`, modelConfig);
+          ? await client.completeWithSystem(BUILD_REPAIR_SYSTEM, userPrompt, modelConfig, signal)
+          : await client.complete(`${BUILD_REPAIR_SYSTEM}\n\n---\n\n${userPrompt}`, modelConfig, undefined, signal);
 
       let text = await send(prompt);
       let blocks = parseEditBlocks(text);
@@ -478,6 +595,7 @@ the corrected lines
       );
       return { id: `build-fix-${round}`, diffs, files: newFiles, reasoning: "compiler error repair", passed: false };
     } catch (e: any) {
+      if (signal?.aborted) throw e;
       this.audit.log("agent", `Build repair: LLM call failed: ${e?.message ?? e}`);
       return undefined;
     }
@@ -607,7 +725,8 @@ the corrected lines
   private async generateCandidates(
     cwd: string,
     failure: TestExecutionResult,
-    round: number
+    round: number,
+    signal?: AbortSignal
   ): Promise<CandidateFix[]> {
     const { config: modelConfig } = await this.modelRouter.resolveDefault();
     const client = await this.llmFactory.getClient(modelConfig);
@@ -627,8 +746,11 @@ the corrected lines
     // is wrong, and only the original intent says which.
     const generation = getGenerationRecord(cwd);
     const generationSection = generation ? `${formatGenerationContext(generation)}\n\n---\n\n` : "";
+    // Remedies from previous sessions whose triggers match this failure.
+    const knownPatterns = getFailurePatternStore().promptSection("testRepair", failureContext);
+    const patternSection = knownPatterns ? `${knownPatterns}\n\n---\n\n` : "";
 
-    const prompt = `${generationSection}The following tests failed in round ${round} of the self-healing loop.
+    const prompt = `${generationSection}${patternSection}The following tests failed in round ${round} of the self-healing loop.
 
 ${failureContext}
 
@@ -681,9 +803,10 @@ Rules:
 - Do NOT escape anything. Write code exactly as it should appear on disk.`;
 
     try {
-      const text = await client.complete(prompt, modelConfig);
+      const text = await client.complete(prompt, modelConfig, undefined, signal);
       return this.parseCandidates(text);
     } catch (e: any) {
+      if (signal?.aborted) throw e;
       this.audit.log("agent", `Self-healing: LLM candidate generation failed: ${e?.message ?? e}`);
       return [];
     }

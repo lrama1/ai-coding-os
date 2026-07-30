@@ -418,6 +418,35 @@ describe("validateGeneratedContent", () => {
     assert.equal(validateGeneratedContent("a.ts", "export const a = 1;"), undefined);
   });
 
+  // Regression: a model whose instruction got buried under restored chat
+  // history copied the prompt's example block verbatim, ~150 times in one
+  // run. It parses as a valid edit, so nothing else would have caught it.
+  it("rejects the prompt's example block echoed back as a file", () => {
+    const echoed = 'import express from "express";\n\nconst app = express();\napp.listen(3000);';
+    const problem = validateGeneratedContent("frontend/src/theme.ts", echoed);
+    assert.ok(problem, "the echoed example must be rejected");
+    assert.match(problem!, /example block from the prompt/);
+  });
+
+  it("rejects an angle-bracket format placeholder", () => {
+    const problem = validateGeneratedContent("a.ts", "<the complete contents of that file>");
+    assert.ok(problem);
+    assert.match(problem!, /format placeholder/);
+  });
+
+  it("still accepts a real server file that happens to call app.listen(3000)", () => {
+    const real = [
+      'import express from "express";',
+      'import { router } from "./interfaces/http/router";',
+      "",
+      "const app = express();",
+      "app.use(express.json());",
+      'app.use("/api", router);',
+      "app.listen(3000);",
+    ].join("\n");
+    assert.equal(validateGeneratedContent("backend/src/server.ts", real), undefined);
+  });
+
   it("accepts valid JSON", () => {
     assert.equal(validateGeneratedContent("package.json", '{"name":"x"}'), undefined);
   });

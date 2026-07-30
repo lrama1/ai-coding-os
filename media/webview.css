@@ -39,6 +39,181 @@ body {
   overflow-y: auto;
 }
 
+/* ---- Sidebar accordion (exclusive expand) ---- */
+
+.accordion {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+}
+
+.accordion-section {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--border);
+}
+
+.accordion-section.accordion-expanded {
+  /* The expanded section takes ALL remaining space. */
+  flex: 1 1 auto;
+}
+
+.accordion-header {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 5px 8px;
+  background: var(--vscode-sideBarSectionHeader-background, var(--input-bg));
+  color: var(--vscode-sideBarSectionHeader-foreground, var(--fg));
+  border: none;
+  text-align: left;
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+
+.accordion-header:hover {
+  background: var(--vscode-list-hoverBackground, var(--input-bg));
+}
+
+.accordion-chevron {
+  display: inline-block;
+  transition: transform 0.12s ease;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.accordion-chevron-open {
+  transform: rotate(90deg);
+}
+
+.accordion-title {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.accordion-badge {
+  font-size: 9px;
+  font-weight: 400;
+  text-transform: none;
+  color: var(--muted);
+}
+
+.accordion-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+/* Views embedded in an accordion body must fill it, not the viewport. */
+.accordion-body .app {
+  height: 100%;
+  min-height: 0;
+}
+
+/* ---- Embedded section content ---- */
+
+.embedded-view {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+}
+
+.section-subtitle {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin-top: 2px;
+}
+
+.kv-table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 11px;
+}
+
+.kv-table td {
+  padding: 2px 6px 2px 0;
+  vertical-align: top;
+}
+
+.agent-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.agent-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 2px;
+  font-size: 11px;
+  border-bottom: 1px dotted var(--border);
+}
+
+.agent-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-model {
+  flex-shrink: 0;
+  font-size: 10px;
+}
+
+.ctx-tree {
+  overflow-y: auto;
+  min-height: 0;
+  flex: 1;
+}
+
+.ctx-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 2px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.ctx-row:hover {
+  background: var(--vscode-list-hoverBackground, var(--input-bg));
+}
+
+.ctx-twist {
+  width: 14px;
+  flex-shrink: 0;
+  background: none;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0;
+  font-size: 10px;
+  text-align: center;
+}
+
+.ctx-row input[type="checkbox"] {
+  margin: 0;
+  flex-shrink: 0;
+}
+
+.ctx-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .header {
   display: flex;
   justify-content: space-between;

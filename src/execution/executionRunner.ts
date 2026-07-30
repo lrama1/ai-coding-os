@@ -1,13 +1,22 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
-import { LanguageAdapter, RunTestOptions, RuntimeCheckResult, TestExecutionResult } from "./types";
-import { detectPackageManager, normalizeDriveLetter } from "./packageManager";
-import { TypeScriptAdapter } from "./typeScriptAdapter";
-import { PythonAdapter } from "./pythonAdapter";
-import { GoAdapter } from "./goAdapter";
-import { RustAdapter } from "./rustAdapter";
+import { LanguageAdapter, RunTestOptions, RuntimeCheckResult, StackCommand, StackFs, TestExecutionResult } from "./types";
+import { normalizeDriveLetter } from "./packageManager";
+import { StackRegistry, stacks } from "./stackRegistry";
 import { AuditLog } from "../orchestration/auditLog";
+
+/** Real-filesystem implementation of the adapters' fs shim. */
+const realFs: StackFs = {
+  exists: (p) => fs.existsSync(p),
+  readFile: (p) => {
+    try {
+      return fs.readFileSync(p, "utf8");
+    } catch {
+      return undefined;
+    }
+  },
+};
 
 /**
  * ExecutionRunner — the core orchestrator for the test execution engine.
@@ -22,14 +31,14 @@ import { AuditLog } from "../orchestration/auditLog";
  * it closes the gap between code generation and execution.
  */
 export class ExecutionRunner {
-  private adapters: LanguageAdapter[] = [];
+  /**
+   * Which stacks exist, and everything stack-specific about them, lives in
+   * the registry. Adding a language never means editing this class.
+   */
+  private readonly registry: StackRegistry;
 
-  constructor(private audit: AuditLog) {
-    // Register built-in adapters (ordered by priority)
-    this.adapters.push(new TypeScriptAdapter());
-    this.adapters.push(new PythonAdapter());
-    this.adapters.push(new GoAdapter());
-    this.adapters.push(new RustAdapter());
+  constructor(private audit: AuditLog, registry: StackRegistry = stacks) {
+    this.registry = registry;
   }
 
   /**
@@ -37,13 +46,7 @@ export class ExecutionRunner {
    * Returns the adapter with the highest confidence score, or undefined.
    */
   async detectAdapter(cwd: string): Promise<LanguageAdapter | undefined> {
-    let best: { adapter: LanguageAdapter; score: number } | undefined;
-    for (const adapter of this.adapters) {
-      const score = await adapter.detectEnvironment(cwd);
-      if (score > 0 && (!best || score > best.score)) {
-        best = { adapter, score };
-      }
-    }
+    const best = await this.registry.detect(cwd);
     if (best) {
       this.audit.log("agent", `ExecutionRunner: detected ${best.adapter.language} (score ${best.score})`);
     }
@@ -97,11 +100,10 @@ export class ExecutionRunner {
       };
     }
 
-    // A package.json alone is enough for TypeScript adapter detection, but
-    // not enough to justify running `npm test`. Generated workspace roots
-    // often contain only `workspaces` metadata and no test runner. Treat
-    // that as "no tests" rather than a failure that starts self-healing.
-    if (adapter.language === "typescript" && !this.hasRunnableTypeScriptTests(testRoot)) {
+    // A project marker alone is not enough to justify running the suite:
+    // generated workspace roots often carry only metadata and no runner.
+    // Treat that as "no tests" rather than a failure that starts healing.
+    if (adapter.hasRunnableTests && !adapter.hasRunnableTests(testRoot, realFs)) {
       return {
         status: "skipped",
         passedTests: 0,
@@ -111,7 +113,7 @@ export class ExecutionRunner {
         stderr: "",
         exitCode: 0,
         stackTraces: [],
-        summary: "No JavaScript/TypeScript test runner or test script is configured — skipping test execution.",
+        summary: `No ${adapter.language} test runner or test script is configured — skipping test execution.`,
         durationMs: 0,
       };
     }
@@ -257,7 +259,7 @@ export class ExecutionRunner {
     for (const root of roots) {
       const adapter = await this.detectAdapter(root);
       if (!adapter) continue;
-      const commands = this.buildRuntimeCommands(root, adapter.language, installDependencies);
+      const commands = this.runtimeCommandsFor(adapter, root, installDependencies);
       for (const check of commands) {
         this.audit.log("agent", `Runtime verification: ${check.command} ${check.args.join(" ")}`, { cwd: root });
         let result: { exitCode: number; stdout: string; stderr: string };
@@ -312,42 +314,15 @@ export class ExecutionRunner {
     return roots;
   }
 
+  /** Any stack's project marker makes this a project root. */
   private hasProjectMarker(dir: string): boolean {
-    return ["package.json", "requirements.txt", "pyproject.toml", "go.mod", "Cargo.toml"].some(
-      (file) => fs.existsSync(path.join(dir, file))
-    );
-  }
-
-  /**
-   * True when dependencies have to be installed before the build can succeed.
-   *
-   * Checking only for a missing node_modules means install runs once and never
-   * again. That is wrong the moment an agent adds a dependency: package.json
-   * gains "@mui/material", nothing installs it, and every following build
-   * fails with "Cannot find module" no matter how many times the code is
-   * repaired. Comparing timestamps catches the edit.
-   */
-  private needsInstall(cwd: string): boolean {
-    const manifest = path.join(cwd, "package.json");
-    if (!fs.existsSync(manifest)) return false;
-
-    // A workspace member's dependencies are usually hoisted to the repo root,
-    // so accept an installed tree at this level or above it.
-    let dir = cwd;
-    for (let depth = 0; depth < 4; depth++) {
-      const modules = path.join(dir, "node_modules");
-      if (fs.existsSync(modules)) {
-        try {
-          return fs.statSync(manifest).mtimeMs > fs.statSync(modules).mtimeMs;
-        } catch {
-          return true;
-        }
+    return this.registry.hasProjectMarker(dir, realFs, path.join, (d) => {
+      try {
+        return fs.readdirSync(d);
+      } catch {
+        return [];
       }
-      const parent = path.dirname(dir);
-      if (parent === dir) break;
-      dir = parent;
-    }
-    return true;
+    });
   }
 
   /**
@@ -362,10 +337,10 @@ export class ExecutionRunner {
   private resolveTestRoots(cwd: string): string[] {
     // A root with its own runner normally delegates to its members
     // (`npm test --workspaces`); running both would double-count.
-    if (this.hasRunnableTypeScriptTests(cwd)) return [cwd];
+    if (this.hasRunnableTests(cwd)) return [cwd];
 
     const members = this.findProjectRoots(cwd).filter(
-      (root) => root !== cwd && this.hasRunnableTypeScriptTests(root)
+      (root) => root !== cwd && this.hasRunnableTests(root)
     );
     if (members.length === 0) return [cwd];
 
@@ -376,108 +351,69 @@ export class ExecutionRunner {
     return members;
   }
 
-  private hasRunnableTypeScriptTests(cwd: string): boolean {
+  /**
+   * Whether ANY registered stack reports a runnable suite here. Adapters
+   * that do not implement the check are assumed to have one (their mere
+   * detection is the signal), matching the pre-registry behaviour for
+   * Python/Go/Rust.
+   */
+  private hasRunnableTests(cwd: string): boolean {
+    for (const adapter of this.registry.list()) {
+      if (!this.adapterClaimsDir(adapter, cwd)) continue;
+      if (!adapter.hasRunnableTests) return true;
+      if (adapter.hasRunnableTests(cwd, realFs)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Whether one adapter's markers are present in `dir`. Markers may be bare
+   * names or extension globs (`*.csproj`), since .NET names its project file
+   * after the project.
+   */
+  private adapterClaimsDir(adapter: LanguageAdapter, dir: string): boolean {
+    const markers = adapter.projectMarkers ?? [];
+    if (markers.length === 0) return false;
+    const names = markers.filter((m) => !m.includes("*"));
+    if (names.some((m) => fs.existsSync(path.join(dir, m)))) return true;
+    const globs = markers.filter((m) => m.startsWith("*.")).map((m) => m.slice(1).toLowerCase());
+    if (globs.length === 0) return false;
     try {
-      const pkg = JSON.parse(fs.readFileSync(path.join(cwd, "package.json"), "utf8"));
-      const dependencies = { ...pkg.dependencies, ...pkg.devDependencies };
-      const testScript = pkg.scripts?.test;
-      return !!(
-        dependencies.vitest ||
-        dependencies.jest ||
-        dependencies["@jest/core"] ||
-        (typeof testScript === "string" && testScript.trim() && !/no test specified/i.test(testScript))
-      );
+      return fs.readdirSync(dir).some((entry) => {
+        const lower = entry.toLowerCase();
+        return globs.some((ext) => lower.endsWith(ext));
+      });
     } catch {
       return false;
     }
   }
 
-  private buildRuntimeCommands(cwd: string, language: string, installDependencies: boolean): Array<{ command: string; args: string[] }> {
-    if (language === "typescript") {
-      const packagePath = path.join(cwd, "package.json");
-      try {
-        const pkg = JSON.parse(fs.readFileSync(packagePath, "utf8"));
-        // Not lockfile-only: a freshly generated project has no lockfile yet,
-        // and installing a pnpm workspace with npm leaves every member
-        // package without node_modules (npm does not read
-        // pnpm-workspace.yaml). The detector also reads workspace
-        // declarations and walks upward for member packages.
-        const packageManager = detectPackageManager(cwd, {
-          exists: (p) => fs.existsSync(p),
-          readFile: (p) => {
-            try {
-              return fs.readFileSync(p, "utf8");
-            } catch {
-              return undefined;
-            }
-          },
-        });
-        const commands: Array<{ command: string; args: string[] }> = [];
-        if (installDependencies && this.needsInstall(cwd)) {
-          commands.push({ command: packageManager, args: ["install"] });
-        }
-        if (pkg.scripts?.build && this.isFiniteBuildScript(pkg.scripts.build)) {
-          commands.push({ command: packageManager, args: ["run", "build"] });
-        }
-        else if (pkg.scripts?.typecheck) commands.push({ command: packageManager, args: packageManager === "npm" ? ["run", "typecheck"] : ["run", "typecheck"] });
-        else {
-          const entry = ["server.js", "index.js", "src/index.js"].find((file) => fs.existsSync(path.join(cwd, file)));
-          if (entry) commands.push({ command: "node", args: ["--check", entry] });
-        }
-        return commands;
-      } catch {
-        return [];
-      }
-    }
-    if (language === "python") {
-      const commands: Array<{ command: string; args: string[] }> = [];
-      if (installDependencies && fs.existsSync(path.join(cwd, "requirements.txt"))) {
-        commands.push({ command: "python", args: ["-m", "pip", "install", "-r", "requirements.txt"] });
-      }
-      commands.push({ command: "python", args: ["-m", "compileall", "-q", "."] });
-      return commands;
-    }
-    if (language === "go") {
-      // `go build ./...` compiles every package without producing binaries in
-      // the source tree, and `go vet` catches the mistakes that compile but
-      // are still wrong. Relying on `go test` to do this only works once tests
-      // exist, which is never true for a freshly generated project.
-      return [
-        { command: "go", args: ["build", "./..."] },
-        { command: "go", args: ["vet", "./..."] },
-      ];
-    }
-    if (language === "rust") {
-      // `cargo check` type-checks the whole crate and is markedly faster than
-      // a full build because it skips code generation.
-      return [{ command: "cargo", args: ["check", "--all-targets"] }];
-    }
-    return [];
-  }
-
   /**
-   * Reject build scripts that plainly launch a long-lived development server.
-   * A generated project occasionally labels `vite`, `next dev`, or a watch
-   * command as "build"; the Verifier must never wait on those indefinitely.
+   * The stack's own deterministic build/compile commands. An adapter that
+   * declares none simply contributes no runtime check — which is how an
+   * unverifiable stack degrades (static editing only) instead of failing.
    */
-  private isFiniteBuildScript(script: unknown): script is string {
-    if (typeof script !== "string") return false;
-    const normalized = script.toLowerCase();
-    return !(
-      /(^|[;&|]\s*)vite(\s|$)/.test(normalized) ||
-      /\b(next|nuxt|astro)\s+dev\b/.test(normalized) ||
-      /\b(tsx|nodemon)\s+watch\b/.test(normalized) ||
-      /(^|\s)--watch(\s|$)/.test(normalized)
-    );
+  private runtimeCommandsFor(
+    adapter: LanguageAdapter,
+    cwd: string,
+    installDependencies: boolean
+  ): StackCommand[] {
+    if (!adapter.buildRuntimeCommands) return [];
+    try {
+      return adapter.buildRuntimeCommands({ cwd, installDependencies, fs: realFs });
+    } catch (e: any) {
+      this.audit.log("agent", `Runtime commands for ${adapter.language} could not be built: ${e?.message ?? e}`);
+      return [];
+    }
   }
 
   /** Register a custom adapter (for extensibility). */
   registerAdapter(adapter: LanguageAdapter): void {
-    this.adapters.push(adapter);
+    this.registry.register(adapter);
   }
 
   /** List all registered adapters. */
   listAdapters(): string[] {
-    return this.adapters.map((a) => a.language);
+    return this.registry.languages();
   }
 }

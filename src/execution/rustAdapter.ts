@@ -1,6 +1,21 @@
 import * as fs from "fs";
 import * as path from "path";
-import { LanguageAdapter, RunTestOptions, TestExecutionResult, StackTrace, TestCase } from "./types";
+import {
+  DiagnosticRule,
+  LanguageAdapter,
+  ParsedDiagnosticFields,
+  RunTestOptions,
+  StackCommand,
+  TestExecutionResult,
+  StackTrace,
+  TestCase,
+} from "./types";
+
+/** cargo: "error[E0308]: mismatched types" then "  --> src/main.rs:4:18" */
+const RUST_HEADER = /^(error|warning)(?:\[([A-Z]\d+)\])?\s*:\s+(.*)$/;
+const RUST_LOCATION = /^\s*-->\s+(.+?):(\d+):(\d+)\s*$/;
+/** How far after a cargo header its "-->" line may appear. */
+const RUST_LOCATION_WINDOW = 3;
 
 /**
  * RustAdapter — runs tests for Rust projects using `cargo test`.
@@ -19,6 +34,10 @@ import { LanguageAdapter, RunTestOptions, TestExecutionResult, StackTrace, TestC
  */
 export class RustAdapter implements LanguageAdapter {
   readonly language = "rust";
+  readonly tier = "executed" as const;
+  readonly projectMarkers = ["Cargo.toml"] as const;
+  readonly indexableExtensions = [".rs"] as const;
+  readonly excludedDirNames = ["target"] as const;
 
   async detectEnvironment(cwd: string): Promise<number> {
     const cargoPath = path.join(cwd, "Cargo.toml");
@@ -27,6 +46,67 @@ export class RustAdapter implements LanguageAdapter {
     const srcDir = path.join(cwd, "src");
     if (fs.existsSync(srcDir) && this.hasRustFiles(srcDir)) return 0.3;
     return 0;
+  }
+
+  /**
+   * `cargo check` type-checks the whole crate and is markedly faster than a
+   * full build because it skips code generation.
+   */
+  buildRuntimeCommands(): StackCommand[] {
+    return [{ command: "cargo", args: ["check", "--all-targets"] }];
+  }
+
+  /**
+   * Cargo prints the message FIRST and the location on a later line, so the
+   * header is stashed and completed by the "-->" that follows it.
+   */
+  diagnosticRules(): DiagnosticRule[] {
+    let pending: { severity: "error" | "warning"; code?: string; message: string; age: number } | undefined;
+    return [
+      {
+        source: "cargo",
+        // Must run AFTER the specific per-file matchers: "error: ..." is a
+        // very broad shape and would otherwise swallow other stacks' lines.
+        priority: 60,
+        match: (line): ParsedDiagnosticFields | undefined => {
+          if (pending) {
+            const loc = line.match(RUST_LOCATION);
+            if (loc) {
+              const header = pending;
+              pending = undefined;
+              return {
+                filePath: loc[1].trim(),
+                line: Number(loc[2]),
+                column: Number(loc[3]),
+                severity: header.severity,
+                message: header.message,
+                code: header.code,
+              };
+            }
+            // "error: could not compile `x` due to 2 previous errors" never
+            // gets a location. Drop it rather than attach it to the next one.
+            if (++pending.age > RUST_LOCATION_WINDOW) pending = undefined;
+          }
+          const header = line.match(RUST_HEADER);
+          if (header) {
+            pending = {
+              severity: header[1].toLowerCase() === "warning" ? "warning" : "error",
+              code: header[2],
+              message: header[3].trim(),
+              age: 0,
+            };
+          }
+          return undefined;
+        },
+      },
+    ];
+  }
+
+  missingDependencyPatterns(): RegExp[] {
+    return [
+      /use of undeclared crate or module `([^`]+)`/i,
+      /can't find crate for `([^`]+)`/i,
+    ];
   }
 
   buildTestCommand(opts: RunTestOptions): { command: string; args: string[] } {

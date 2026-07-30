@@ -7,9 +7,12 @@ import { Guardrails } from "../orchestration/guardrails";
 import { AuditLog } from "../orchestration/auditLog";
 import { LogChannel } from "./logChannel";
 import { FlowGraphViewProvider } from "./flowGraphViewProvider";
-import { HostMessage, WebviewMessage, Provider } from "../shared/types";
+import { HostMessage, WebviewMessage, Provider, ChatSession, SidebarSection } from "../shared/types";
 import { MSG } from "../shared/constants";
 import { decideAutoApprove } from "../orchestration/remediationApproval";
+import { ChatSessionStore } from "./chatSessionStore";
+import { listContextEntries, toggleContextPath } from "./contextTreeData";
+import { readSettings, saveSettings } from "./settingsData";
 
 interface Deps {
   indexService: IndexService;
@@ -20,6 +23,7 @@ interface Deps {
   audit: AuditLog;
   logChannel: LogChannel;
   flowGraphView: FlowGraphViewProvider;
+  sessionStore: ChatSessionStore;
 }
 
 /**
@@ -44,13 +48,17 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
    */
   private approvedFilePaths: string[] = [];
   private autoApproveRoundsLeft = 0;
+  /** Questions already nudged about, so one question yields one toast. */
+  private readonly nudgedQuestionIds = new Set<string>();
 
   constructor(private ctx: vscode.ExtensionContext, private deps: Deps) {
     // Push status updates to the active sidebar view
     this.deps.indexService.onStatusChange((status) => this.broadcast({ type: "index-status", status }));
-    this.deps.contextManager.onProfilesChange((profiles) =>
-      this.broadcast({ type: "context-profiles", profiles })
-    );
+    this.deps.contextManager.onProfilesChange((profiles) => {
+      this.broadcast({ type: "context-profiles", profiles, activeId: this.deps.contextManager.getActive()?.id });
+      // A profile edit changes checked states anywhere in the Context tree.
+      this.broadcast({ type: "context-tree-changed" });
+    });
     this.deps.agentHost.onAgentsChange(() => this.broadcastAgents());
     // Forward audit log entries to the webview for the log panel AND
     // to the VS Code Output channel so logs appear in the standard
@@ -59,6 +67,31 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
       this.broadcast({ type: "audit-entry", category: entry.category, message: entry.message });
       this.deps.logChannel.appendAudit(entry);
     });
+    // Follow-up questions are answered in the panel as stacked cards —
+    // parallel workers can ask at once, which a modal cannot represent.
+    this.deps.agentHost.onQuestionsChange((questions) => {
+      this.broadcast({ type: "pending-questions", questions });
+      this.nudgeIfHidden(questions);
+    });
+  }
+
+  /**
+   * When a question arrives and the panel is not visible, route the user to
+   * it with ONE non-modal notification. The question itself stays in the
+   * panel: a modal would steal focus, could not stack with a second
+   * question, and would lose the answer if dismissed.
+   */
+  private nudgeIfHidden(questions: import("../shared/types").AgentQuestion[]): void {
+    if (questions.length === 0) return;
+    if (this.view?.visible) return;
+    const newest = questions[questions.length - 1];
+    if (this.nudgedQuestionIds.has(newest.id)) return;
+    this.nudgedQuestionIds.add(newest.id);
+    void vscode.window
+      .showInformationMessage(`${newest.askedBy} needs a decision: ${newest.question}`, "Open Panel")
+      .then((choice) => {
+        if (choice === "Open Panel") void vscode.commands.executeCommand("aiCodingOS.prompt.focus");
+      });
   }
 
   /** Called by VS Code when the sidebar webview view is first shown. */
@@ -68,7 +101,7 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
       enableScripts: true,
       localResourceRoots: [this.ctx.extensionUri],
     };
-    view.webview.html = this.getHtml(view.webview, "main");
+    view.webview.html = this.getHtml(view.webview, "sidebar");
     view.webview.onDidReceiveMessage(
       (msg: WebviewMessage) => this.onMessage(msg, view),
       null,
@@ -88,6 +121,27 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
     }
     await vscode.commands.executeCommand("aiCodingOS.prompt.focus");
     return this.view;
+  }
+
+  /**
+   * Reveal the sidebar and expand one accordion section (Chat, Context,
+   * Index, Agents or Settings). Used by commands that used to focus the
+   * dedicated native views.
+   */
+  async revealSection(section: SidebarSection): Promise<void> {
+    await this.openOrReveal();
+    this.broadcast({ type: "expand-section", section });
+  }
+
+  /** Refresh the Context section (e.g. after a workspace folder change). */
+  refreshContextViews(): void {
+    this.broadcast({ type: "context-profiles", profiles: this.deps.contextManager.list(), activeId: this.deps.contextManager.getActive()?.id });
+    this.broadcast({ type: "context-tree-changed" });
+  }
+
+  /** Re-send the agents list (e.g. after env-key provider detection changes effective models). */
+  refreshAgents(): void {
+    void this.broadcastAgents();
   }
 
   openContextPicker(): void {
@@ -199,10 +253,45 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
 
   private async sendInitialState(target: vscode.WebviewView | vscode.WebviewPanel): Promise<void> {
     this.post(target, { type: "index-status", status: this.deps.indexService.getStatus() });
-    this.post(target, { type: "context-profiles", profiles: this.deps.contextManager.list() });
+    this.post(target, { type: "context-profiles", profiles: this.deps.contextManager.list(), activeId: this.deps.contextManager.getActive()?.id });
     await this.sendAgents(target);
     this.post(target, { type: "roles", roles: this.deps.agentHost.listRoles() });
     this.post(target, { type: "detected-keys", keys: this.deps.modelRouter.getDetectedKeys() });
+    // Restore the conversation. Without this, a reload (or the extension-host
+    // restart from opening a generated project) left the panel blank and
+    // stripped every follow-up of its multi-turn context.
+    this.sendSessions(target);
+    const recent = this.deps.sessionStore.mostRecent(this.workspaceKey());
+    if (recent) this.post(target, { type: "session-restored", session: recent });
+    // A question asked while the panel was closed must be visible the moment
+    // it opens — an agent could be waiting on it right now.
+    const pending = this.deps.agentHost.pendingQuestions();
+    if (pending.length > 0) this.post(target, { type: "pending-questions", questions: pending });
+  }
+
+  /** Stable identity for the current workspace, for tagging sessions. */
+  private workspaceKey(): string | undefined {
+    const folders = vscode.workspace.workspaceFolders;
+    if (!folders || folders.length === 0) return undefined;
+    return folders
+      .map((f) => f.uri.fsPath.replace(/\\/g, "/").toLowerCase())
+      .sort()
+      .join("|");
+  }
+
+  private sendSessions(target: vscode.WebviewView | vscode.WebviewPanel): void {
+    const key = this.workspaceKey();
+    this.post(target, {
+      type: "sessions",
+      sessions: this.deps.sessionStore.listForWorkspace(key).map((s) => ({
+        id: s.id,
+        title: s.title,
+        createdAt: s.createdAt,
+        updatedAt: s.updatedAt,
+        workspaceKey: s.workspaceKey,
+        turnCount: s.turns.length,
+      })),
+    });
   }
 
   private async onMessage(
@@ -217,7 +306,38 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
         this.post(target, { type: "index-status", status: this.deps.indexService.getStatus() });
         break;
       case MSG.REQUEST_CONTEXT_PROFILES:
-        this.post(target, { type: "context-profiles", profiles: this.deps.contextManager.list() });
+        this.post(target, { type: "context-profiles", profiles: this.deps.contextManager.list(), activeId: this.deps.contextManager.getActive()?.id });
+        break;
+      case MSG.REQUEST_CONTEXT_TREE:
+        this.post(target, {
+          type: "context-tree",
+          parentPath: msg.parentPath,
+          entries: await listContextEntries(this.deps.contextManager, msg.parentPath),
+        });
+        break;
+      case MSG.CONTEXT_TOGGLE:
+        // save() inside fires onProfilesChange, which broadcasts both the
+        // updated profiles and context-tree-changed to every webview.
+        toggleContextPath(this.deps.contextManager, msg.fsPath, msg.checked);
+        break;
+      case MSG.SET_ACTIVE_PROFILE:
+        this.deps.contextManager.setActive(msg.profileId);
+        // setActive does not emit — refresh the tree views explicitly.
+        this.broadcast({ type: "context-profiles", profiles: this.deps.contextManager.list(), activeId: msg.profileId });
+        this.broadcast({ type: "context-tree-changed" });
+        break;
+      case MSG.OPEN_CONTEXT_PICKER:
+        this.openContextPicker();
+        break;
+      case MSG.OPEN_AGENT_CONFIG:
+        this.openAgentConfig();
+        break;
+      case MSG.REQUEST_SETTINGS:
+        this.post(target, { type: "settings", settings: readSettings() });
+        break;
+      case MSG.SAVE_SETTINGS:
+        await saveSettings(msg.settings);
+        this.post(target, { type: "info", message: "Settings saved." });
         break;
       case MSG.REQUEST_AGENTS:
         await this.sendAgents(target);
@@ -255,6 +375,43 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
         break;
       case MSG.RUN_PROMPT:
         await this.handleRunPrompt(msg, target);
+        break;
+      case MSG.CANCEL_RUN:
+        if (this.deps.agentHost.cancelRun(msg.runId)) {
+          this.post(target, { type: "prompt-progress", runId: msg.runId, phase: "cancelled", message: "Stopping the active agents and commands…" });
+        } else {
+          this.post(target, { type: "info", message: "That run has already finished." });
+        }
+        break;
+      case MSG.SAVE_SESSION: {
+        // The webview owns the transcript and sends it whole after every
+        // change — one source of truth beats reconciling per-turn deltas
+        // against React state.
+        const session: ChatSession = { ...msg.session, workspaceKey: msg.session.workspaceKey ?? this.workspaceKey() };
+        this.deps.sessionStore.save(session);
+        this.sendSessions(target);
+        break;
+      }
+      case MSG.ANSWER_QUESTION:
+        if (!this.deps.agentHost.answerQuestion(msg.questionId, msg.value)) {
+          this.post(target, { type: "info", message: "That question was already answered or the run ended." });
+        }
+        break;
+      case MSG.DEFER_QUESTION:
+        this.deps.agentHost.deferQuestion(msg.questionId);
+        break;
+      case MSG.REQUEST_SESSIONS:
+        this.sendSessions(target);
+        break;
+      case MSG.LOAD_SESSION: {
+        const session = this.deps.sessionStore.get(msg.sessionId);
+        if (session) this.post(target, { type: "session-restored", session });
+        else this.post(target, { type: "error", message: "That conversation is no longer available." });
+        break;
+      }
+      case MSG.DELETE_SESSION:
+        this.deps.sessionStore.delete(msg.sessionId);
+        this.sendSessions(target);
         break;
       case MSG.APPROVE_DIFFS:
         if (msg.approved) {

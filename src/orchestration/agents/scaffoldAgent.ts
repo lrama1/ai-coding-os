@@ -17,6 +17,8 @@ import {
   validateGeneratedContent,
 } from "../scaffoldPlan";
 import { recordGeneration } from "../../execution/generationContext";
+import { getFailurePatternStore } from "../../execution/failurePatternRegistry";
+import { ProjectSetupPanel } from "../../ui/projectSetupPanel";
 
 /**
  * ScaffoldAgent — creates new projects, files, and directory structures.
@@ -149,12 +151,17 @@ export class ScaffoldAgent extends Agent {
     );
 
     ctx.onProgress?.("planning", "Planning the file manifest…");
+    // Failure classes previous runs paid to learn (workspace:* under npm,
+    // missing @types, vite-env.d.ts…) — cheaper to avoid at plan time than
+    // to heal at build time.
+    const knownPitfalls = getFailurePatternStore().promptSection("scaffold");
+    const pitfallSection = knownPitfalls ? `\n\n---\n\n${knownPitfalls}` : "";
     let plan: ScaffoldPlan;
     try {
       const planText = await this.complete(
         ctx,
         SCAFFOLD_PLAN_SYSTEM,
-        `${preamble}\n\n---\n\nTask:\n${ctx.prompt}\n\nReply with the JSON manifest only.`
+        `${preamble}\n\n---\n\nTask:\n${ctx.prompt}${pitfallSection}\n\nReply with the JSON manifest only.`
       );
       plan = parseScaffoldPlan(planText, { maxFiles });
     } catch (e: any) {
@@ -255,9 +262,15 @@ export class ScaffoldAgent extends Agent {
       return undefined;
     }
 
+    // A packaging manifest that names a file nobody generated breaks the
+    // INSTALL, which happens before any build or smoke check can run — so no
+    // later gate would catch it.
+    const manifestFixes = this.fixManifestReferences(ctx, generated);
+
     const summary = [
       `Planned ${plan.files.length} file(s) and wrote ${generated.length}.`,
       repaired > 0 ? `Repaired ${repaired} file(s) flagged by the pre-build typecheck.` : "",
+      manifestFixes > 0 ? `Added ${manifestFixes} file(s) referenced by a packaging manifest.` : "",
       failed.length > 0 ? `Could not write: ${failed.join(", ")}.` : "",
       plan.notes ?? "",
     ]
@@ -274,6 +287,54 @@ export class ScaffoldAgent extends Agent {
       text: summary,
       files: generated.map((g) => ({ path: g.path, content: g.content, overwrite: false })),
     };
+  }
+
+  /**
+   * Satisfy packaging-manifest file references that generation missed.
+   *
+   * Field failure (spongebob-001): `backend/pyproject.toml` declared
+   * `readme = "README.md"` while the only README sat at the repo root, so
+   * hatchling refused to build metadata and `pip install -e .` failed before
+   * a single line of the app ran. No existing gate sees this — the Python
+   * build gate is `compileall` (which never reads pyproject.toml), the shadow
+   * typecheck is TypeScript-only, and the smoke run never gets to start.
+   *
+   * Generating the promised file is preferred over editing the manifest: the
+   * reference is nearly always intentional (a package SHOULD have a readme)
+   * and a per-package README is useful in its own right. Anything not safely
+   * auto-fixable is logged for the human and the repair pass.
+   *
+   * Mutates `generated` in place. Never throws.
+   */
+  private fixManifestReferences(
+    ctx: AgentRunContext,
+    generated: Array<{ path: string; content: string }>
+  ): number {
+    try {
+      const { findMissingManifestReferences, autofixableReference } =
+        require("../manifestReferences") as typeof import("../manifestReferences");
+      const findings = findMissingManifestReferences(generated);
+      let added = 0;
+      for (const finding of findings) {
+        const fix = autofixableReference(finding);
+        if (!fix) {
+          ctx.audit.log("agent", `Scaffold: ${finding.message} (not auto-fixable — left for repair)`);
+          this.broadcast(ctx, "finding", `Scaffold: ${finding.message}`);
+          continue;
+        }
+        // Re-check: two manifests may name the same missing file.
+        if (generated.some((g) => g.path.replace(/\\/g, "/").toLowerCase() === fix.path.toLowerCase())) {
+          continue;
+        }
+        generated.push(fix);
+        added++;
+        ctx.audit.log("agent", `Scaffold: generated ${fix.path} because ${finding.message}`);
+      }
+      return added;
+    } catch (e: any) {
+      ctx.audit.log("agent", `Scaffold: manifest-reference check skipped (${e?.message ?? e})`);
+      return 0;
+    }
   }
 
   /**
@@ -376,7 +437,12 @@ export class ScaffoldAgent extends Agent {
           SCAFFOLD_FILE_SYSTEM,
           correction ? `${basePrompt}\n\n---\n\n${correction}` : basePrompt,
           (t) => toFileCreations(parseEditBlocks(t)),
-          { useTools: false }
+          // Writing one file from a settled manifest is self-contained.
+          // Prepending chat history (which a restored session supplies on
+          // EVERY call) buries the instruction under unrelated turns, and the
+          // model falls back to copying the example block from the system
+          // prompt — 42 files' worth of retries for nothing.
+          { useTools: false, noHistory: true }
         );
         parsed = res.parsed;
       } catch (e: any) {
@@ -519,7 +585,9 @@ export class ScaffoldAgent extends Agent {
         SCAFFOLD_FILE_SYSTEM,
         prompt,
         (t) => toFileCreations(parseEditBlocks(t)),
-        { useTools: false }
+        // Self-contained like generateOneFile: the diagnostics and the file
+        // are in the prompt, and chat history only crowds them out.
+        { useTools: false, noHistory: true }
       );
       const match = pickGeneratedFile(parsed, opts.target.path);
       if (!match) {
@@ -555,38 +623,35 @@ export class ScaffoldAgent extends Agent {
   }
 
   /**
-   * Prompt the user to select a parent folder and enter a project name.
-   * Returns the full path to the project folder, or undefined if cancelled.
+   * Ask where the new project goes, when the host did not already settle it.
+   *
+   * This is a genuine fallback: a scaffold node can execute without a
+   * pre-chosen target (the run was classified as an edit but planned a
+   * scaffold node, a direct software-engineer run, or an empty workspace).
+   * It MUST use the same setup panel as the host path — this used to be a
+   * second, older implementation with stacked quick inputs, so the same
+   * flow showed two completely different UIs depending on how the run was
+   * classified.
    */
   private async promptForTargetDir(ctx: AgentRunContext, workspaceRoot: string): Promise<string | undefined> {
-    // Step 1: Pick a parent folder
-    const parentUri = await vscode.window.showOpenDialog({
-      canSelectFiles: false,
-      canSelectFolders: true,
-      canSelectMany: false,
-      defaultUri: vscode.Uri.file(workspaceRoot),
-      openLabel: "Select parent folder",
-      title: "AI Coding OS — Select parent folder for the new project",
+    const setup = await ProjectSetupPanel.show({
+      name: this.inferProjectName(ctx.prompt) || "new-project",
+      // The parent of the workspace, not the workspace itself: a new project
+      // belongs beside the current one, not nested inside it.
+      parentDir: workspaceRoot
+        ? (require("path") as typeof import("path")).dirname(workspaceRoot)
+        : (require("os") as typeof import("os")).homedir(),
+      prompt: ctx.prompt,
     });
-    if (!parentUri || parentUri.length === 0) return undefined;
-
-    // Step 2: Enter a project name
-    const defaultName = this.inferProjectName(ctx.prompt) || "new-project";
-    const projectName = await vscode.window.showInputBox({
-      prompt: "Project folder name",
-      placeHolder: "e.g. my-qa-app",
-      value: defaultName,
-      validateInput: (v) => {
-        if (!v.trim()) return "Name cannot be empty";
-        if (!/^[a-zA-Z0-9-_]+$/.test(v)) return "Use only letters, numbers, hyphens, and underscores";
-        return null;
-      },
-    });
-    if (!projectName) return undefined;
-
-    const targetDir = vscode.Uri.joinPath(parentUri[0], projectName).fsPath;
-    ctx.audit.log("agent", `Scaffold: user selected ${targetDir}`);
-    return targetDir;
+    if (!setup) return undefined;
+    if (setup.additionalRequirements) {
+      // Fold the extra requirements into this agent's prompt so the manifest
+      // planning pass below sees them.
+      ctx.prompt = `${ctx.prompt}\n\n## Additional requirements\n${setup.additionalRequirements}`;
+      ctx.audit.log("agent", `Scaffold: setup form added extra requirements (${setup.additionalRequirements.length} chars)`);
+    }
+    ctx.audit.log("agent", `Scaffold: user selected ${setup.targetDir}`);
+    return setup.targetDir;
   }
 
   /** Try to infer a reasonable project name from the prompt. */

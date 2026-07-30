@@ -86,9 +86,62 @@ export function collectEditorState(): EditorState {
         state.diagnostics.push(entry);
       }
     }
+
+    // Uncommitted git changes: the user's working set. Read from the
+    // built-in Git extension's API — no child process, no git binary
+    // dependency of our own.
+    state.gitChanges = collectGitChanges();
   } catch {
     // Editor state is an enhancement. A collector failure must never
     // degrade a run below what it was before this feature existed.
   }
   return state;
+}
+
+/**
+ * Working-tree + index changes from the built-in Git extension. Returns
+ * undefined when the extension is missing/inactive or there is no repo —
+ * callers treat that as "no signal", not as "clean tree".
+ */
+function collectGitChanges(): Array<{ filePath: string; status: string }> | undefined {
+  try {
+    const gitExt = vscode.extensions.getExtension("vscode.git");
+    if (!gitExt?.isActive) return undefined;
+    const api = gitExt.exports?.getAPI?.(1);
+    if (!api || api.repositories.length === 0) return undefined;
+
+    // Status enum of the Git extension API (subset we care about).
+    const statusName = (s: number): string => {
+      switch (s) {
+        case 0: // INDEX_MODIFIED
+        case 5: // MODIFIED
+          return "modified";
+        case 1: // INDEX_ADDED
+          return "added";
+        case 2: // INDEX_DELETED
+        case 6: // DELETED
+          return "deleted";
+        case 3: // INDEX_RENAMED
+          return "renamed";
+        case 7: // UNTRACKED
+          return "untracked";
+        default:
+          return "changed";
+      }
+    };
+
+    const out: Array<{ filePath: string; status: string }> = [];
+    const seen = new Set<string>();
+    for (const repo of api.repositories) {
+      for (const change of [...repo.state.workingTreeChanges, ...repo.state.indexChanges]) {
+        const rel = relative(change.uri);
+        if (!rel || seen.has(rel)) continue;
+        seen.add(rel);
+        out.push({ filePath: rel, status: statusName(change.status) });
+      }
+    }
+    return out.length > 0 ? out : undefined;
+  } catch {
+    return undefined;
+  }
 }

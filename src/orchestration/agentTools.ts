@@ -28,6 +28,15 @@ export interface AgentToolSource {
     name: string,
     limit: number
   ): Promise<Array<{ name: string; kind: string; filePath: string; line: number }>>;
+  /** Callers, callees, and declarations of a symbol, from the call-graph index. Optional — hosts without an index omit it. */
+  findUsages?(
+    name: string,
+    limit: number
+  ): Promise<{
+    callers: Array<{ from: string; filePath: string; line: number }>;
+    callees: Array<{ to: string; filePath: string; line: number }>;
+    declarations: Array<{ kind: string; filePath: string; line: number }>;
+  }>;
 }
 
 /** Output caps. A tool that floods the context window is worse than no tool. */
@@ -92,6 +101,19 @@ export const AGENT_TOOLS: ToolDefinition[] = [
       properties: {
         name: { type: "string", description: "Exact or partial symbol name." },
         limit: { type: "number", description: `Max results (default 15, max ${MAX_SEARCH_RESULTS}).` },
+      },
+      required: ["name"],
+    },
+  },
+  {
+    name: "find_usages",
+    description:
+      "Find every caller of a function or method (from the indexed call graph), plus its declaration sites and what it calls. Use this BEFORE changing a function's signature, name, or behaviour — the callers listed are the exact places your change can break.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Exact function or method name (case-sensitive)." },
+        limit: { type: "number", description: `Max results per category (default 25, max ${MAX_SEARCH_RESULTS * 2}).` },
       },
       required: ["name"],
     },
@@ -243,6 +265,45 @@ export function createToolExecutor(
           return `${hits.length} symbol(s) matching "${name}":\n${lines.join("\n")}`;
         }
 
+        case "find_usages": {
+          const name = typeof args.name === "string" ? args.name.trim() : "";
+          if (!name) return "Error: 'name' is required.";
+          if (!source.findUsages) {
+            return "find_usages is not available here — use grep to search for the name instead.";
+          }
+          onCall?.(call.name, name);
+          const limit = clampLimit(args.limit, 25, MAX_SEARCH_RESULTS * 2);
+          const usages = await source.findUsages(name, limit);
+          if (usages.callers.length === 0 && usages.declarations.length === 0 && usages.callees.length === 0) {
+            return (
+              `No indexed usages of "${name}". Either it is unused, dynamically referenced, or the index is stale — ` +
+              `confirm with grep before concluding it is safe to change.`
+            );
+          }
+          const parts: string[] = [];
+          if (usages.declarations.length > 0) {
+            parts.push(
+              `Declared (${usages.declarations.length}):`,
+              ...usages.declarations.map((d) => `- ${d.kind} — ${displayPath(root, d.filePath)}:${d.line}`)
+            );
+          }
+          if (usages.callers.length > 0) {
+            parts.push(
+              `Called by (${usages.callers.length}):`,
+              ...usages.callers.map((c) => `- ${c.from}() — ${displayPath(root, c.filePath)}:${c.line}`)
+            );
+          } else {
+            parts.push("Called by: nothing in the index (dynamic calls and JSX/event bindings are not tracked — grep to be sure).");
+          }
+          if (usages.callees.length > 0) {
+            parts.push(
+              `Calls (${usages.callees.length}):`,
+              ...usages.callees.map((c) => `- ${c.to}() — ${displayPath(root, c.filePath)}:${c.line}`)
+            );
+          }
+          return `Usages of "${name}":\n${parts.join("\n")}`;
+        }
+
         case "grep": {
           const pattern = typeof args.pattern === "string" ? args.pattern : "";
           if (!pattern) return "Error: 'pattern' is required.";
@@ -319,6 +380,7 @@ You can call tools to inspect the workspace. Use them:
 - Call read_file before editing any file whose current contents you have not been shown. A SEARCH block that does not byte-match the file is rejected.
 - Call grep to find every occurrence of a literal string or regex, and to confirm the exact current text of a line before you quote it in a SEARCH block. If your SEARCH text appears more than once in the file, include more surrounding lines until it is unique.
 - Call search_code or find_symbol to locate code instead of guessing at file paths.
+- Call find_usages before changing a function's signature, name, or behaviour — its callers are the exact places the change can break, and every one of them may need a matching edit.
 - Call list_files when you are unsure what exists.
 
 Stop calling tools once you have what you need, then give your complete answer.

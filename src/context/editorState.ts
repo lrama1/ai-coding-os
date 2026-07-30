@@ -20,6 +20,13 @@ export interface EditorDiagnostic {
   message: string;
 }
 
+export interface GitChange {
+  /** Workspace-relative path. */
+  filePath: string;
+  /** "modified" | "added" | "deleted" | "untracked" | "renamed". */
+  status: string;
+}
+
 export interface EditorState {
   /** Workspace-relative path of the active editor's file. */
   activeFile?: string;
@@ -31,6 +38,11 @@ export interface EditorState {
   openFiles: string[];
   /** Current problems for open files (errors first, capped). */
   diagnostics: EditorDiagnostic[];
+  /**
+   * Uncommitted git changes — the user's working set. "Continue where I
+   * left off" and "fix what I broke" both mean these files.
+   */
+  gitChanges?: GitChange[];
 }
 
 const MAX_SELECTION_CHARS = 6000;
@@ -38,6 +50,7 @@ const MAX_SURROUNDING_LINES = 40;
 const MAX_OPEN_FILES = 12;
 const MAX_DIAGNOSTICS = 25;
 const MAX_DIAGNOSTIC_MSG_CHARS = 200;
+const MAX_GIT_CHANGES = 20;
 
 export const EDITOR_STATE_LIMITS = {
   MAX_SELECTION_CHARS,
@@ -45,6 +58,7 @@ export const EDITOR_STATE_LIMITS = {
   MAX_OPEN_FILES,
   MAX_DIAGNOSTICS,
   MAX_DIAGNOSTIC_MSG_CHARS,
+  MAX_GIT_CHANGES,
 };
 
 /** Clamp a raw state to the prompt-safe limits above. */
@@ -79,12 +93,15 @@ export function clampEditorState(state: EditorState): EditorState {
       text: lines.slice(0, MAX_SURROUNDING_LINES).join("\n"),
     };
   }
+  if (state.gitChanges && state.gitChanges.length > 0) {
+    out.gitChanges = state.gitChanges.slice(0, MAX_GIT_CHANGES);
+  }
   return out;
 }
 
 /** Is there anything worth telling the model? */
 export function hasEditorSignal(state: EditorState): boolean {
-  return !!state.activeFile || state.openFiles.length > 0 || state.diagnostics.length > 0;
+  return !!state.activeFile || state.openFiles.length > 0 || state.diagnostics.length > 0 || (state.gitChanges?.length ?? 0) > 0;
 }
 
 /**
@@ -127,6 +144,10 @@ export function formatEditorState(state: EditorState): string {
     );
     parts.push(`Current problems in open files:\n${lines.join("\n")}`);
   }
+  if (s.gitChanges && s.gitChanges.length > 0) {
+    const lines = s.gitChanges.map((c) => `- ${c.filePath} (${c.status})`);
+    parts.push(`Uncommitted changes (the user's current working set):\n${lines.join("\n")}`);
+  }
   parts.push(
     "When the request says \"this\", \"here\", or names nothing, it most likely refers to the active file or selection. When the request names something else, follow the request."
   );
@@ -146,6 +167,7 @@ export function editorStateBoost(state: EditorState): (filePath: string) => numb
   const active = state.activeFile ? norm(state.activeFile) : undefined;
   const open = new Set(state.openFiles.map(norm));
   const withProblems = new Set(state.diagnostics.map((d) => norm(d.filePath)));
+  const changed = new Set((state.gitChanges ?? []).map((c) => norm(c.filePath)));
 
   const matches = (candidate: string, target: string) =>
     candidate === target || candidate.endsWith(`/${target}`) || target.endsWith(`/${candidate}`);
@@ -156,6 +178,10 @@ export function editorStateBoost(state: EditorState): (filePath: string) => numb
     if (active && matches(p, active)) boost += 12;
     else if ([...open].some((o) => matches(p, o))) boost += 5;
     if ([...withProblems].some((d) => matches(p, d))) boost += 3;
+    // Uncommitted edits are the working set — "continue" and "fix what I
+    // broke" both point here. Weaker than the active file, comparable to
+    // an open tab.
+    if ([...changed].some((c) => matches(p, c))) boost += 4;
     return boost;
   };
 }

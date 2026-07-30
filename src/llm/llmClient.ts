@@ -16,8 +16,8 @@ import { ToolCall, ToolLoopOptions, ToolLoopResult } from "./toolTypes";
  * Implementations: CopilotLlmClient, OpenAiLlmClient, AnthropicLlmClient, OpenRouterLlmClient.
  */
 export interface LlmClient {
-  complete(prompt: string, opts: ModelConfig, onProgress?: (chunk: string) => void): Promise<string>;
-  completeWithSystem?(systemPrompt: string, userPrompt: string, opts: ModelConfig): Promise<string>;
+  complete(prompt: string, opts: ModelConfig, onProgress?: (chunk: string) => void, signal?: AbortSignal): Promise<string>;
+  completeWithSystem?(systemPrompt: string, userPrompt: string, opts: ModelConfig, signal?: AbortSignal): Promise<string>;
   /**
    * Run a tool-calling loop: the model may request workspace reads and is
    * re-prompted with the results until it answers or `maxTurns` is reached.
@@ -67,8 +67,17 @@ export class LlmClientFactory {
 
 /** Copilot via the VS Code LM API. */
 export class CopilotLlmClient implements LlmClient {
-  async complete(prompt: string, opts: ModelConfig): Promise<string> {
-    return this.completeWithSystem("", prompt, opts);
+  async complete(prompt: string, opts: ModelConfig, _onProgress?: (chunk: string) => void, signal?: AbortSignal): Promise<string> {
+    return this.completeWithSystem("", prompt, opts, signal);
+  }
+
+  /** Bridge a run's AbortSignal into the LM API's CancellationToken. */
+  private toToken(signal?: AbortSignal): vscode.CancellationToken | undefined {
+    if (!signal) return undefined;
+    const source = new vscode.CancellationTokenSource();
+    if (signal.aborted) source.cancel();
+    else signal.addEventListener("abort", () => source.cancel(), { once: true });
+    return source.token;
   }
 
   /** Resolve the configured model id to an available LM API model. */
@@ -118,7 +127,7 @@ export class CopilotLlmClient implements LlmClient {
    * The truncation continuation implemented for the HTTP providers cannot be
    * applied here. Use a direct API key for very large generations.
    */
-  async completeWithSystem(systemPrompt: string, userPrompt: string, opts: ModelConfig): Promise<string> {
+  async completeWithSystem(systemPrompt: string, userPrompt: string, opts: ModelConfig, signal?: AbortSignal): Promise<string> {
     const model = await this.selectModel(opts);
 
     // The VS Code LM API has no dedicated system role. Instructions must be
@@ -131,8 +140,9 @@ export class CopilotLlmClient implements LlmClient {
       ),
     ];
 
+    const token = this.toToken(signal);
     const doRequest = async (): Promise<string> => {
-      const response = await model.sendRequest(messages, { justification: "AI Coding OS prompt" });
+      const response = await model.sendRequest(messages, { justification: "AI Coding OS prompt" }, token);
       let out = "";
       for await (const chunk of response.text) out += chunk;
       return out;
@@ -183,7 +193,8 @@ export class CopilotLlmClient implements LlmClient {
       const response = await this.withTimeout(
         model.sendRequest(
           messages,
-          isFinalTurn ? { justification: "AI Coding OS prompt" } : { tools, justification: "AI Coding OS prompt" }
+          isFinalTurn ? { justification: "AI Coding OS prompt" } : { tools, justification: "AI Coding OS prompt" },
+          this.toToken(loop.signal)
         ),
         "Copilot request"
       );
@@ -227,17 +238,31 @@ export class CopilotLlmClient implements LlmClient {
 
 abstract class HttpLlmClient implements LlmClient {
   constructor(protected apiKey?: string) {}
-  abstract complete(prompt: string, opts: ModelConfig, onProgress?: (c: string) => void): Promise<string>;
+  abstract complete(prompt: string, opts: ModelConfig, onProgress?: (c: string) => void, signal?: AbortSignal): Promise<string>;
   protected ensureKey(): void {
     if (!this.apiKey) throw new Error("Missing API key for provider.");
   }
-  protected timeoutSignal(): { signal: AbortSignal; clear: () => void } {
+  /**
+   * Timeout signal for one HTTP request, optionally combined with the run's
+   * cancellation signal so pressing Cancel aborts the in-flight fetch (and
+   * stops paying for tokens) instead of letting it run to completion.
+   */
+  protected timeoutSignal(external?: AbortSignal): { signal: AbortSignal; clear: () => void } {
     const timeoutMs = vscode.workspace
       .getConfiguration("aiCodingOS.defaults")
       .get<number>("timeoutMs", 120000);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
-    return { signal: controller.signal, clear: () => clearTimeout(timer) };
+    const onExternalAbort = () => controller.abort();
+    if (external?.aborted) controller.abort();
+    else external?.addEventListener("abort", onExternalAbort, { once: true });
+    return {
+      signal: controller.signal,
+      clear: () => {
+        clearTimeout(timer);
+        external?.removeEventListener("abort", onExternalAbort);
+      },
+    };
   }
 
   supportsTools(): boolean {
@@ -324,7 +349,7 @@ abstract class HttpLlmClient implements LlmClient {
       // Withhold tools on the last turn so the model produces an answer.
       if (!isFinalTurn) body.tools = tools;
 
-      const { signal, clear } = this.timeoutSignal();
+      const { signal, clear } = this.timeoutSignal(loop.signal);
       let json: any;
       try {
         const res = await fetch(endpoint, {
@@ -393,11 +418,11 @@ function parseToolArgs(raw: unknown): Record<string, any> {
 }
 
 export class OpenAiLlmClient extends HttpLlmClient {
-  async complete(prompt: string, opts: ModelConfig): Promise<string> {
-    return this.completeWithSystem("", prompt, opts);
+  async complete(prompt: string, opts: ModelConfig, _onProgress?: (c: string) => void, signal?: AbortSignal): Promise<string> {
+    return this.completeWithSystem("", prompt, opts, signal);
   }
 
-  async completeWithSystem(systemPrompt: string, userPrompt: string, opts: ModelConfig): Promise<string> {
+  async completeWithSystem(systemPrompt: string, userPrompt: string, opts: ModelConfig, runSignal?: AbortSignal): Promise<string> {
     this.ensureKey();
     const base: Array<{ role: string; content: string }> = [];
     if (systemPrompt) base.push({ role: "system", content: systemPrompt });
@@ -417,7 +442,7 @@ export class OpenAiLlmClient extends HttpLlmClient {
         ...buildTemperatureParams("openai", opts.modelId, opts.temperature),
         messages,
       };
-      const { signal, clear } = this.timeoutSignal();
+      const { signal, clear } = this.timeoutSignal(runSignal);
       try {
         const res = await fetch("https://api.openai.com/v1/chat/completions", {
           method: "POST",
@@ -509,7 +534,7 @@ export class OpenAiLlmClient extends HttpLlmClient {
       // Withhold tools on the last turn so the model produces an answer.
       if (!isFinalTurn) body.tools = tools;
 
-      const { signal, clear } = this.timeoutSignal();
+      const { signal, clear } = this.timeoutSignal(loop.signal);
       let json: any;
       try {
         const res = await fetch("https://api.openai.com/v1/responses", {
@@ -570,11 +595,11 @@ export class OpenAiLlmClient extends HttpLlmClient {
 }
 
 export class AnthropicLlmClient extends HttpLlmClient {
-  async complete(prompt: string, opts: ModelConfig): Promise<string> {
-    return this.completeWithSystem("", prompt, opts);
+  async complete(prompt: string, opts: ModelConfig, _onProgress?: (c: string) => void, signal?: AbortSignal): Promise<string> {
+    return this.completeWithSystem("", prompt, opts, signal);
   }
 
-  async completeWithSystem(systemPrompt: string, userPrompt: string, opts: ModelConfig): Promise<string> {
+  async completeWithSystem(systemPrompt: string, userPrompt: string, opts: ModelConfig, runSignal?: AbortSignal): Promise<string> {
     this.ensureKey();
     const base: any[] = [{ role: "user", content: userPrompt }];
 
@@ -592,7 +617,7 @@ export class AnthropicLlmClient extends HttpLlmClient {
         messages,
       };
       if (systemPrompt) body.system = systemPrompt;
-      const { signal, clear } = this.timeoutSignal();
+      const { signal, clear } = this.timeoutSignal(runSignal);
       try {
         const res = await fetch("https://api.anthropic.com/v1/messages", {
           method: "POST",
@@ -651,7 +676,7 @@ export class AnthropicLlmClient extends HttpLlmClient {
       // Withhold tools on the last turn so the model produces an answer.
       if (!isFinalTurn) body.tools = tools;
 
-      const { signal, clear } = this.timeoutSignal();
+      const { signal, clear } = this.timeoutSignal(loop.signal);
       let json: any;
       try {
         const res = await fetch("https://api.anthropic.com/v1/messages", {
@@ -714,11 +739,11 @@ export class AnthropicLlmClient extends HttpLlmClient {
 }
 
 export class OpenRouterLlmClient extends HttpLlmClient {
-  async complete(prompt: string, opts: ModelConfig): Promise<string> {
-    return this.completeWithSystem("", prompt, opts);
+  async complete(prompt: string, opts: ModelConfig, _onProgress?: (c: string) => void, signal?: AbortSignal): Promise<string> {
+    return this.completeWithSystem("", prompt, opts, signal);
   }
 
-  async completeWithSystem(systemPrompt: string, userPrompt: string, opts: ModelConfig): Promise<string> {
+  async completeWithSystem(systemPrompt: string, userPrompt: string, opts: ModelConfig, runSignal?: AbortSignal): Promise<string> {
     this.ensureKey();
     const base: Array<{ role: string; content: string }> = [];
     if (systemPrompt) base.push({ role: "system", content: systemPrompt });
@@ -738,7 +763,7 @@ export class OpenRouterLlmClient extends HttpLlmClient {
         ...buildTemperatureParams("openrouter", opts.modelId, opts.temperature),
         messages,
       };
-      const { signal, clear } = this.timeoutSignal();
+      const { signal, clear } = this.timeoutSignal(runSignal);
       try {
         const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
           method: "POST",

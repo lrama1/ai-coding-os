@@ -14,8 +14,33 @@ export class FlowGraphViewProvider implements vscode.Disposable {
   private panel: vscode.WebviewPanel | undefined;
   private readonly snapshots = new Map<string, FlowGraphSnapshot>();
   private activeRunId: string | undefined;
+  private readonly cancelEmitter = new vscode.EventEmitter<string>();
+  /** Raised when the dedicated Flow Graph stop control is pressed. */
+  readonly onCancelRun = this.cancelEmitter.event;
+  private readonly retryEmitter = new vscode.EventEmitter<{ runId: string; nodeId: string }>();
+  /** Raised when the user asks to retry a failed node from the Flow Graph. */
+  readonly onRetryNode = this.retryEmitter.event;
+  /** Called when retained snapshots change, so they can be persisted. */
+  private persistHook: (() => void) | undefined;
 
   constructor(private ctx: vscode.ExtensionContext) {}
+
+  setPersistHook(hook: () => void): void {
+    this.persistHook = hook;
+  }
+
+  /** Retained snapshots, for run-state persistence across reloads. */
+  exportSnapshots(): Array<{ runId: string; snapshot: FlowGraphSnapshot }> {
+    return [...this.snapshots.entries()].map(([runId, snapshot]) => ({ runId, snapshot }));
+  }
+
+  /** Restore snapshots from before a reload without clobbering live ones. */
+  importSnapshots(entries: Array<{ runId: string; snapshot: FlowGraphSnapshot }>): void {
+    for (const { runId, snapshot } of entries) {
+      if (!this.snapshots.has(runId)) this.snapshots.set(runId, snapshot);
+    }
+    if (!this.activeRunId) this.activeRunId = Array.from(this.snapshots.keys()).at(-1);
+  }
 
   /** Open (or reveal) the flow graph panel. */
   openOrReveal(runId?: string): vscode.WebviewPanel {
@@ -43,9 +68,14 @@ export class FlowGraphViewProvider implements vscode.Disposable {
     // The initial graph message can otherwise race the React webview's
     // message listener. Re-send cached state once the webview announces
     // it is ready.
-    this.panel.webview.onDidReceiveMessage((msg: { type?: string }) => {
-      if (msg.type !== "webview-ready") return;
-      this.postActiveSnapshot();
+    this.panel.webview.onDidReceiveMessage((msg: { type?: string; runId?: string; nodeId?: string }) => {
+      if (msg.type === "webview-ready") {
+        this.postActiveSnapshot();
+      } else if (msg.type === "cancel-run" && msg.runId) {
+        this.cancelEmitter.fire(msg.runId);
+      } else if (msg.type === "retry-node" && msg.runId && msg.nodeId) {
+        this.retryEmitter.fire({ runId: msg.runId, nodeId: msg.nodeId });
+      }
     }, null, this.ctx.subscriptions);
     this.panel.onDidDispose(() => (this.panel = undefined), null, this.ctx.subscriptions);
     return this.panel;
@@ -59,6 +89,8 @@ export class FlowGraphViewProvider implements vscode.Disposable {
     if (index >= 0) snapshot.graph.nodes[index] = node;
     else snapshot.graph.nodes.push(node);
     if (this.activeRunId === runId) this.postActiveSnapshot();
+    // High-frequency during a run, but the persist hook is debounced.
+    this.persistHook?.();
   }
 
   /** Add an agent communication message (renders as a communication edge). */
@@ -74,9 +106,10 @@ export class FlowGraphViewProvider implements vscode.Disposable {
   /** Set a new task graph (resets the view). */
   setTaskGraph(runId: string, graph: TaskGraph): void {
     const previous = this.snapshots.get(runId);
-    this.snapshots.set(runId, { graph, messages: previous?.messages ?? [], setupSteps: previous?.setupSteps });
+    this.snapshots.set(runId, { runId, graph, messages: previous?.messages ?? [], setupSteps: previous?.setupSteps });
     this.activeRunId = runId;
     if (this.panel) this.postActiveSnapshot();
+    this.persistHook?.();
   }
 
   /** Attach the run's derived setup/run instructions (markdown lines). */
@@ -132,6 +165,8 @@ export class FlowGraphViewProvider implements vscode.Disposable {
   }
 
   dispose(): void {
+    this.cancelEmitter.dispose();
+    this.retryEmitter.dispose();
     this.panel?.dispose();
     this.panel = undefined;
   }

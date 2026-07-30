@@ -139,7 +139,12 @@ export interface TaskGraphNode {
   writeScopes?: string[];
   inputs: any;
   outputs?: any;
-  status: "pending" | "running" | "done" | "failed" | "skipped";
+  /**
+   * "waiting" means the worker asked the user a question and its deadline is
+   * paused. It is a live state, not a terminal one — the executor never
+   * treats it as finished, and a reload marks it interrupted like "running".
+   */
+  status: "pending" | "running" | "waiting" | "done" | "failed" | "skipped";
   logs: string[];
   dependsOn?: string[];
 }
@@ -150,8 +155,84 @@ export interface TaskGraph {
   createdAt: number;
 }
 
+/** A selectable answer to an agent's follow-up question. */
+export interface QuestionChoice {
+  /** The value sent back to the agent. */
+  value: string;
+  /** Short label shown on the option. */
+  label: string;
+  /** Why this option, or what it implies. */
+  detail?: string;
+  /** Marks the agent's own preference. */
+  recommended?: boolean;
+}
+
+/**
+ * A clarifying question from an agent, awaiting the user.
+ *
+ * Questions are answered in the chat panel (stacked cards, never modals —
+ * parallel workers can ask at once) and mirrored on the Flow Graph so it is
+ * obvious WHICH worker is blocked.
+ */
+export interface AgentQuestion {
+  id: string;
+  runId: string;
+  /** Task graph node that is waiting, when the question came from one. */
+  nodeId?: string;
+  /** Worker identity for attribution, e.g. "Backend Engineer". */
+  askedBy: string;
+  question: string;
+  /** Extra context: why the agent needs this. */
+  detail?: string;
+  choices: QuestionChoice[];
+  /** Whether a typed answer is accepted alongside the choices. */
+  allowFreeform: boolean;
+  /** What the agent will assume if the user defers or does not answer. */
+  defaultAnswer?: string;
+  askedAt: number;
+  /** When the agent will proceed on its own, if a soft deadline is set. */
+  expiresAt?: number;
+}
+
+export interface QuestionAnswer {
+  questionId: string;
+  value: string;
+  source: "user" | "default" | "timeout" | "cancelled";
+}
+
+/** One prompt/response exchange in the chat panel, as persisted. */
+export interface ChatTurn {
+  /** The run id — also links the turn to its retained Flow Graph. */
+  id: string;
+  prompt: string;
+  agentId: string;
+  timestamp: number;
+  status: "running" | "done" | "error";
+  result?: string;
+  summary?: string;
+  nextSteps?: string[];
+  error?: string;
+}
+
+/**
+ * A persisted conversation. Diffs and file creations are deliberately NOT
+ * stored: they are large, and re-offering a stale diff after a restart
+ * would invite applying an edit against files that have since changed.
+ */
+export interface ChatSession {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  /** Which workspace this conversation happened in, when there was one. */
+  workspaceKey?: string;
+  turns: ChatTurn[];
+}
+
 /** Complete renderable state retained for one prompt's Flow Graph. */
 export interface FlowGraphSnapshot {
+  /** Prompt run that owns this retained graph; used by the Flow Graph stop button. */
+  runId?: string;
   graph: TaskGraph;
   messages: AgentMessage[];
   /**
@@ -221,6 +302,18 @@ export interface AvailableModel {
   contextWindow?: number;
 }
 
+/** One row of the Context section's lazy file tree. */
+export interface ContextTreeEntry {
+  name: string;
+  fsPath: string;
+  isDir: boolean;
+  /** Included in the active profile (or profile has no restrictions). */
+  checked: boolean;
+}
+
+/** Accordion sections of the sidebar webview. */
+export type SidebarSection = "chat" | "context" | "index" | "agents" | "settings";
+
 export type WebviewMessage =
   | { type: "webview-ready" }
   | { type: "request-index-status" }
@@ -235,17 +328,30 @@ export type WebviewMessage =
   | { type: "remove-key"; provider: Provider }
   | { type: "validate-key"; provider: Provider; key: string }
   | { type: "run-prompt"; runId: string; prompt: string; contextProfileId?: string; agentId?: CatalogAgentId; modelOverride?: ModelConfig; conversationHistory?: Array<{ role: "user" | "assistant"; content: string; agentId?: string; timestamp?: number }> }
+  | { type: "cancel-run"; runId: string }
+  | { type: "retry-node"; runId: string; nodeId: string }
+  | { type: "answer-question"; questionId: string; value: string }
+  | { type: "defer-question"; questionId: string }
+  | { type: "save-session"; session: ChatSession }
+  | { type: "request-sessions" }
+  | { type: "load-session"; sessionId: string }
+  | { type: "delete-session"; sessionId: string }
   | { type: "approve-diffs"; diffs: DiffEntry[]; approved: boolean }
   | { type: "reindex" }
   | { type: "request-settings" }
   | { type: "save-settings"; settings: Record<string, any> }
   | { type: "show-log" }
   | { type: "log-line"; line: string }
-  | { type: "open-flow-graph"; runId: string };
+  | { type: "open-flow-graph"; runId: string }
+  | { type: "request-context-tree"; parentPath?: string }
+  | { type: "context-toggle"; fsPath: string; checked: boolean }
+  | { type: "set-active-profile"; profileId?: string }
+  | { type: "open-context-picker" }
+  | { type: "open-agent-config" };
 
 export type HostMessage =
   | { type: "index-status"; status: IndexStatus }
-  | { type: "context-profiles"; profiles: ContextProfile[] }
+  | { type: "context-profiles"; profiles: ContextProfile[]; activeId?: string }
   | { type: "agents"; agents: AgentConfig[]; effectiveModels?: Record<string, { provider: Provider; modelId: string; source: string }> }
   | { type: "roles"; roles: CatalogAgentDefinition[] }
   | { type: "detected-keys"; keys: DetectedKey[] }
@@ -258,5 +364,21 @@ export type HostMessage =
   | { type: "task-graph-update"; nodes: TaskGraphNode[] }
   | { type: "flow-graph-state"; snapshot: FlowGraphSnapshot }
   | { type: "agent-message"; message: AgentMessage }
+  | { type: "sessions"; sessions: SessionSummary[] }
+  | { type: "session-restored"; session: ChatSession }
+  | { type: "pending-questions"; questions: AgentQuestion[] }
+  | { type: "context-tree"; parentPath?: string; entries: ContextTreeEntry[] }
+  | { type: "context-tree-changed" }
+  | { type: "expand-section"; section: SidebarSection }
   | { type: "error"; runId?: string; message: string }
   | { type: "info"; message: string };
+
+/** A session as listed in the panel's history picker. */
+export interface SessionSummary {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  workspaceKey?: string;
+  turnCount: number;
+}

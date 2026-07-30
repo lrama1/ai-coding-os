@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import * as path from "path";
-import { AgentConfig, AgentId, AgentInstance, CatalogAgentDefinition, CatalogAgentId, TaskGraph, TaskGraphNode, DiffEntry, FileCreation, ModelConfig, WorkerAgentId } from "../shared/types";
+import { AgentConfig, AgentId, AgentInstance, AgentQuestion, CatalogAgentDefinition, CatalogAgentId, TaskGraph, TaskGraphNode, DiffEntry, FileCreation, ModelConfig, WorkerAgentId } from "../shared/types";
 import { DEFAULT_AGENTS } from "../shared/defaultAgents";
 import { listCatalogAgents } from "../shared/agentCatalog";
 import { IndexService } from "../indexing/indexService";
@@ -31,6 +31,14 @@ import { InlineAgent } from "./agents/inlineAgent";
 import { ScaffoldAgent } from "./agents/scaffoldAgent";
 import { VerifierAgent } from "./agents/verifierAgent";
 import { ReviewerAgent } from "./agents/reviewerAgent";
+import { RunCancellation, childCancellation, isRunCancelledError } from "./cancellation";
+import { resetForRetry } from "./taskGraphExecutor";
+import { PersistedContinuation, PersistedRetryableRun } from "./runStatePersistence";
+import { PromptIntent, classifyIntent } from "./intentRouter";
+import { inferTargetDirFromPrompt } from "./targetResolver";
+import { ProjectSetupPanel } from "../ui/projectSetupPanel";
+import { QuestionBroker } from "./questionBroker";
+import { formatDecisionsForPrompt, openDecisions } from "./projectDecisions";
 
 interface PendingApprovalContinuation {
   runId: string;
@@ -78,6 +86,22 @@ export class AgentHost implements vscode.Disposable {
   private readonly setupStepsEmitter = new vscode.EventEmitter<{ runId: string; steps: string[] }>();
   readonly onSetupSteps = this.setupStepsEmitter.event;
 
+  /**
+   * Outstanding follow-up questions. Parallel workers can ask at once, so
+   * this is a collection the UI renders as stacked cards — never a modal,
+   * which would hide one question behind another.
+   */
+  readonly questions = new QuestionBroker();
+  private readonly questionsEmitter = new vscode.EventEmitter<AgentQuestion[]>();
+  readonly onQuestionsChange = this.questionsEmitter.event;
+  /**
+   * Decision ids already answered on the setup form, per run. The Architect
+   * consults this so a choice made on the form is never asked again — being
+   * asked something you just answered is the fastest way to make the feature
+   * feel broken.
+   */
+  private readonly settledDecisions = new Map<string, Set<string>>();
+
   /** The target directory from the last scaffold run (for approval flow). */
   private lastTargetDir: string | undefined;
   private readonly permissions = new PermissionStore();
@@ -91,6 +115,76 @@ export class AgentHost implements vscode.Disposable {
    * user to reload the window out from under a running repair.
    */
   private pendingProjectOffer: string | undefined;
+  /** Active run signals, keyed by the client-supplied run id. */
+  private readonly cancellations = new Map<string, RunCancellation>();
+  /**
+   * Finished pipeline runs that can be re-entered at a failed node.
+   * Holds the graph (with per-node outputs) and enough request context to
+   * rebuild worker prompts — retrying re-runs only the failed subtree.
+   */
+  private readonly retryableRuns = new Map<
+    string,
+    { prompt: string; conversationHistory?: ConversationTurn[]; targetDir?: string; taskGraph: TaskGraph }
+  >();
+  /**
+   * Called whenever resumable state (paused approval, retryable runs)
+   * changes, so the host can persist it across extension-host reloads.
+   * Wired by extension activation; a no-op until then.
+   */
+  private persistHook: (() => void) | undefined;
+
+  setPersistHook(hook: () => void): void {
+    this.persistHook = hook;
+  }
+
+  /** Resumable state for persistence. */
+  getPersistableState(): {
+    pendingApprovalContinuation?: PersistedContinuation;
+    retryableRuns: PersistedRetryableRun[];
+    lastTargetDir?: string;
+  } {
+    return {
+      pendingApprovalContinuation: this.pendingApprovalContinuation,
+      retryableRuns: [...this.retryableRuns.entries()].map(([runId, s]) => ({ runId, ...s })),
+      lastTargetDir: this.lastTargetDir,
+    };
+  }
+
+  /** Restore resumable state after an extension-host reload. */
+  restorePersistedState(state: {
+    pendingApprovalContinuation?: PersistedContinuation;
+    retryableRuns: PersistedRetryableRun[];
+  }): void {
+    if (state.pendingApprovalContinuation && !this.pendingApprovalContinuation) {
+      this.pendingApprovalContinuation = state.pendingApprovalContinuation;
+      this.audit.log("agent", `Restored a run paused for approval (${state.pendingApprovalContinuation.runId}) from before the reload`);
+    }
+    for (const run of state.retryableRuns) {
+      if (!this.retryableRuns.has(run.runId)) {
+        const { runId, ...rest } = run;
+        this.retryableRuns.set(runId, rest);
+      }
+    }
+    if (state.retryableRuns.length > 0) {
+      this.audit.log("agent", `Restored ${state.retryableRuns.length} retryable run(s) from before the reload`);
+    }
+  }
+
+  /** Whether a restored approval continuation is waiting to be resumed. */
+  hasPendingApproval(): boolean {
+    return !!this.pendingApprovalContinuation;
+  }
+
+  /** The diffs of the pending continuation (for re-presenting approval after a reload). */
+  getPendingApprovalDiffs(): DiffEntry[] {
+    return this.pendingApprovalContinuation?.diffs?.filter((d) => !d.approved) ?? [];
+  }
+
+  /** Drop a restored continuation the user chose not to resume. */
+  discardPendingApproval(): void {
+    this.pendingApprovalContinuation = undefined;
+    this.persistHook?.();
+  }
 
   /** Current task graph nodes (for live UI updates). */
   private currentNodes: TaskGraphNode[] = [];
@@ -105,6 +199,165 @@ export class AgentHost implements vscode.Disposable {
     return this.lastTargetDir;
   }
 
+  /**
+   * Build the `askUser` capability for one worker, or undefined when it may
+   * not ask: questions disabled, or the run has spent its budget. An agent
+   * that cannot ask proceeds on its own judgement, so the budget degrades
+   * quality slightly rather than failing anything.
+   *
+   * `guard` is the node's pausable deadline — waiting for a human must not
+   * count against the node's timeout, or asking would kill the asker.
+   */
+  private buildAskUser(
+    runId: string,
+    instance: AgentInstance | undefined,
+    guard?: { pause: () => void; resume: () => void },
+    onProgress?: (phase: string, message: string) => void
+  ): AgentRunContext["askUser"] {
+    const cfg = vscode.workspace.getConfiguration("aiCodingOS.agents");
+    if (!cfg.get<boolean>("allowQuestions", true)) return undefined;
+    const maxQuestions = Math.max(0, cfg.get<number>("maxQuestionsPerRun", 3));
+    if (maxQuestions === 0) return undefined;
+    const answerTimeoutMs = Math.max(0, cfg.get<number>("questionTimeoutMs", 300000));
+
+    return async (request) => {
+      // Budget is checked at ask time, not capability-build time: parallel
+      // workers share one allowance.
+      if (this.questions.askedCount(runId) >= maxQuestions) {
+        this.audit.log(
+          "agent",
+          `Question budget spent (${maxQuestions}) — ${instance?.displayName ?? "worker"} proceeding with its default`
+        );
+        return { questionId: "", value: request.defaultAnswer, source: "default" };
+      }
+      const question: AgentQuestion = {
+        id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        runId,
+        nodeId: instance?.nodeId,
+        askedBy: instance?.displayName ?? "AI Coding OS",
+        question: request.question,
+        detail: request.detail,
+        choices: request.choices,
+        allowFreeform: request.allowFreeform !== false,
+        defaultAnswer: request.defaultAnswer,
+        askedAt: Date.now(),
+        expiresAt: answerTimeoutMs > 0 ? Date.now() + answerTimeoutMs : undefined,
+      };
+      // Show the node as waiting and stop its clock while the human thinks.
+      const node = instance?.nodeId ? this.currentNodes.find((n) => n.id === instance.nodeId) : undefined;
+      if (node) {
+        node.status = "waiting";
+        node.logs.push(`waiting for an answer: ${request.question}`);
+        this.nodeUpdateEmitter.fire({ runId, node });
+      }
+      guard?.pause();
+      onProgress?.("waiting", `${question.askedBy} needs a decision — answer in the AI Coding OS panel`);
+      this.audit.log("agent", `${question.askedBy} asked: ${request.question}`);
+      try {
+        const answer = await this.questions.ask(question, { timeoutMs: answerTimeoutMs });
+        this.audit.log("agent", `Answer (${answer.source}) for "${request.question}": ${answer.value.slice(0, 200)}`);
+        return answer;
+      } finally {
+        guard?.resume();
+        if (node && node.status === "waiting") {
+          node.status = "running";
+          this.nodeUpdateEmitter.fire({ runId, node });
+        }
+      }
+    };
+  }
+
+  /** Deliver a user's answer to a waiting agent. */
+  answerQuestion(questionId: string, value: string): boolean {
+    return this.questions.answer(questionId, value, "user");
+  }
+
+  /** The user asked the agent to decide for itself. */
+  deferQuestion(questionId: string): boolean {
+    return this.questions.useDefault(questionId);
+  }
+
+  /** Every unanswered question, for the UI. */
+  pendingQuestions(): AgentQuestion[] {
+    return this.questions.list();
+  }
+
+  /** Whether a finished run retains enough state to retry a failed node. */
+  canRetry(runId: string, nodeId: string): boolean {
+    const state = this.retryableRuns.get(runId);
+    const node = state?.taskGraph.nodes.find((n) => n.id === nodeId);
+    return !!node && (node.status === "failed" || node.status === "skipped");
+  }
+
+  /**
+   * Re-run a failed node (and its failed/skipped descendants) without
+   * re-paying for the nodes that already succeeded. Completed nodes keep
+   * their outputs, which are replayed into downstream prompts exactly as
+   * they were on the first pass.
+   */
+  async retryFromNode(
+    runId: string,
+    nodeId: string,
+    onProgress?: (phase: string, message: string) => void
+  ): Promise<{ result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string }> {
+    const state = this.retryableRuns.get(runId);
+    if (!state) throw new Error("This run can no longer be retried — its state is not retained.");
+    const graph = state.taskGraph;
+    const resetIds = resetForRetry(graph, nodeId);
+    if (resetIds.length === 0) {
+      throw new Error(`Node ${nodeId} is not in a retryable state (only failed or skipped nodes can be retried).`);
+    }
+    this.audit.log("agent", `Retrying run ${runId} from node ${nodeId} (${resetIds.length} node(s) reset)`);
+    for (const node of graph.nodes) {
+      if (resetIds.includes(node.id)) this.nodeUpdateEmitter.fire({ runId, node });
+    }
+
+    const cancellation = new RunCancellation();
+    this.cancellations.set(runId, cancellation);
+    const bus = new AgentMessageBus(this.audit);
+    this.busEmitter.fire({ runId, bus });
+    try {
+      return await this.executeGraphAndSummarize(
+        {
+          runId,
+          prompt: state.prompt,
+          onProgress,
+          conversationHistory: state.conversationHistory,
+          targetDir: state.targetDir,
+          cancellation,
+        },
+        graph,
+        bus
+      );
+    } catch (error: any) {
+      if (isRunCancelledError(error)) {
+        return { result: "Run cancelled by user.", taskGraph: graph };
+      }
+      throw error;
+    } finally {
+      this.cancellations.delete(runId);
+      bus.dispose();
+    }
+  }
+
+  /** Request a safe, cooperative stop for a specific prompt run. */
+  cancelRun(runId: string): boolean {
+    const cancellation = this.cancellations.get(runId);
+    if (!cancellation || cancellation.cancelled) return false;
+    cancellation.cancel();
+    // Outstanding questions must be settled, not abandoned: an agent awaiting
+    // an answer would otherwise hang on a promise nobody will ever resolve.
+    this.questions.cancelRun(runId);
+    this.settledDecisions.delete(runId);
+    if (this.pendingApprovalContinuation?.runId === runId) {
+      this.pendingApprovalContinuation = undefined;
+      this.persistHook?.();
+    }
+    this.pendingProjectOffer = undefined;
+    this.audit.log("agent", `Run ${runId} cancelled by user.`);
+    return true;
+  }
+
   constructor(
     private ctx: vscode.ExtensionContext,
     private indexService: IndexService,
@@ -115,6 +368,9 @@ export class AgentHost implements vscode.Disposable {
     private audit: AuditLog
   ) {
     this.executor.setAuditLog(audit);
+    // Republish broker changes as a VS Code event so the UI layers stay
+    // free of the broker's internals.
+    this.questions.onChange((questions) => this.questionsEmitter.fire(questions));
     this.lastTargetDir = this.ctx.workspaceState.get<string>("aiCodingOS.lastTargetDir");
     for (const [id, cfg] of Object.entries(DEFAULT_AGENTS)) {
       this.agents.set(id as AgentId, cfg);
@@ -167,55 +423,189 @@ export class AgentHost implements vscode.Disposable {
     conversationHistory?: ConversationTurn[];
   }): Promise<{ result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string }> {
     const runId = opts.runId ?? `run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const cancellation = new RunCancellation();
+    this.cancellations.set(runId, cancellation);
     const roleId = opts.agentId ?? "auto";
     const initialGraph = this.createPromptGraph(runId, opts.prompt, roleId);
     this.currentNodes = initialGraph.nodes;
     this.graphEmitter.fire({ runId, graph: initialGraph });
-    let targetDir: string | undefined;
-    if ((roleId === "auto" || roleId === "software-engineer") && this.isExplicitNewProjectRequest(opts.prompt)) {
-      targetDir = await this.promptForNewProjectTarget(opts.prompt);
-      if (!targetDir) {
-        this.finishPromptGraph(runId, initialGraph, "skipped", "New project creation cancelled.");
-        return { result: "New project creation cancelled — no target folder was selected.", taskGraph: initialGraph };
-      }
-      this.rememberTargetDir(targetDir);
-      this.audit.log("agent", `New project target selected before planning: ${targetDir}`);
-    } else if (
-      (roleId === "auto" || roleId === "software-engineer") &&
-      this.lastTargetDir &&
-      require("fs").existsSync(this.lastTargetDir) &&
-      opts.conversationHistory?.some((turn) => turn.content.includes(this.lastTargetDir!))
-    ) {
-      targetDir = this.lastTargetDir;
-      this.audit.log("agent", `Using last generated project as follow-up target: ${targetDir}`);
-    }
     let result: { result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string };
     try {
+      cancellation.throwIfCancelled();
+      // What kind of work is this? The regex fast path answers the obvious
+      // cases for free; one small model call answers the rest. A question
+      // must not get a task graph and a verifier, and a pasted stack trace
+      // deserves the debugger, not a generic plan.
+      let intent: PromptIntent | undefined;
+      if (roleId === "auto" || roleId === "software-engineer") {
+        intent = await this.classifyPromptIntent(opts, cancellation);
+      }
+      cancellation.throwIfCancelled();
+      let targetDir: string | undefined;
+      // The regex is a FALLBACK for when classification is disabled or
+      // failed — never an override. A pasted pip/npm error mentioning the
+      // original request ("the app you built…", "Failed to build …
+      // packages") matches the regex easily, and OR-ing it in used to send
+      // a debug prompt to the new-project folder picker.
+      const wantsNewProject =
+        intent === "new-project" || (intent === undefined && this.isExplicitNewProjectRequest(opts.prompt));
+      if ((roleId === "auto" || roleId === "software-engineer") && wantsNewProject) {
+        const setup = await this.promptForNewProjectTarget(opts.prompt);
+        cancellation.throwIfCancelled();
+        if (!setup) {
+          this.finishPromptGraph(runId, initialGraph, "skipped", "New project creation cancelled.");
+          this.cancellations.delete(runId);
+          return { result: "New project creation cancelled — no target folder was selected.", taskGraph: initialGraph };
+        }
+        targetDir = setup.targetDir;
+        // Requirements typed into the setup form are part of the request:
+        // fold them in before planning so the architect and every worker
+        // sees them, rather than discovering them in a later remediation.
+        if (setup.additionalRequirements) {
+          opts = {
+            ...opts,
+            prompt: `${opts.prompt}\n\n## Additional requirements\n${setup.additionalRequirements}`,
+          };
+          this.audit.log("agent", `Setup form added ${setup.additionalRequirements.length} chars of extra requirements`);
+        }
+        // Decisions chosen on the form are prepended as settled fact, and
+        // recorded so the Architect does not ask about them again mid-run.
+        const decisionText = formatDecisionsForPrompt(setup.decisions ?? {});
+        if (decisionText) {
+          opts = { ...opts, prompt: `${decisionText}${opts.prompt}` };
+          this.settledDecisions.set(runId, new Set(Object.keys(setup.decisions ?? {})));
+          this.audit.log(
+            "agent",
+            `Setup form settled: ${Object.entries(setup.decisions ?? {}).map(([k, v]) => `${k}=${v}`).join(", ")}`
+          );
+        }
+        this.rememberTargetDir(targetDir);
+        this.audit.log("agent", `New project target selected before planning: ${targetDir}`);
+      } else if (
+        (roleId === "auto" || roleId === "software-engineer") &&
+        this.lastTargetDir &&
+        require("fs").existsSync(this.lastTargetDir) &&
+        opts.conversationHistory?.some((turn) => turn.content.includes(this.lastTargetDir!))
+      ) {
+        targetDir = this.lastTargetDir;
+        this.audit.log("agent", `Using last generated project as follow-up target: ${targetDir}`);
+      } else if (roleId === "auto" || roleId === "software-engineer") {
+        // A pasted error trace names its files with absolute paths — the
+        // strongest available signal for WHICH project the user means.
+        // Without this, a fresh conversation about a generated project
+        // resolved no target and agents answered from the open workspace
+        // ("the accessible workspace is X, not Y").
+        const fs = require("fs") as typeof import("fs");
+        const inferred = inferTargetDirFromPrompt(
+          opts.prompt,
+          {
+            exists: (p) => fs.existsSync(p),
+            isDirectory: (p) => {
+              try {
+                return fs.statSync(p).isDirectory();
+              } catch {
+                return false;
+              }
+            },
+            // Lets a .NET root be recognised by *.csproj, whose name varies.
+            listDir: (p) => {
+              try {
+                return fs.readdirSync(p);
+              } catch {
+                return [];
+              }
+            },
+          },
+          {
+            preferredRoot: this.lastTargetDir,
+            workspaceRoots: (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath),
+          }
+        );
+        if (inferred) {
+          targetDir = inferred;
+          this.rememberTargetDir(inferred);
+          this.audit.log("agent", `Target project inferred from paths in the prompt: ${inferred}`);
+          opts.onProgress?.("routing", `Working against ${inferred}`);
+        }
+      }
       switch (roleId) {
         case "auto":
-          result = await this.runArchitectPipeline({ ...opts, runId, roleId, targetDir });
+          if (intent === "question") {
+            // Read-only answer: no task graph, no workers, no verifier.
+            result = await this.runSingleAgent("navigation", { ...opts, roleId: "architect", targetDir, cancellation });
+          } else if (intent === "debug") {
+            // Diagnose, then FIX. The debugger produces analysis text only;
+            // a user pasting an error expects a proposed change, not an
+            // essay ending in "open line 38 yourself". The refactor step
+            // turns the diagnosis into diffs that flow through the normal
+            // approval gate.
+            // runId enables askUser: a pasted error is exactly where "is the
+            // code wrong or is the test wrong?" comes up.
+            const diagnosis = await this.runSingleAgent("debugger", { ...opts, roleId: "debugger", targetDir, cancellation, runId });
+            opts.onProgress?.("remediating", "Diagnosis complete — proposing a fix…");
+            try {
+              const fix = await this.runSingleAgent("refactor", {
+                ...opts,
+                roleId: "software-engineer",
+                targetDir,
+                cancellation,
+                prompt:
+                  `Apply the smallest reliable fix for the diagnosed problem below. ` +
+                  `Output SEARCH/REPLACE diffs; do not merely describe the change.\n\n` +
+                  `## User's report\n${opts.prompt}\n\n## Diagnosis\n${diagnosis.result.slice(0, 8000)}`,
+              });
+              result = {
+                result: `${diagnosis.result}\n\n---\n\n## Proposed fix\n${fix.result}`,
+                diffs: fix.diffs,
+                files: fix.files,
+                targetDir,
+              };
+            } catch (fixError: any) {
+              if (isRunCancelledError(fixError)) throw fixError;
+              // The diagnosis alone is still valuable — deliver it with the
+              // failure noted instead of losing both.
+              this.audit.log("agent", `Debug fix pass failed (${fixError?.message ?? fixError}); returning diagnosis only`);
+              result = {
+                result: `${diagnosis.result}\n\n---\n\n> A fix could not be proposed automatically: ${fixError?.message ?? fixError}`,
+                targetDir,
+              };
+            }
+          } else {
+            result = await this.runArchitectPipeline({ ...opts, runId, roleId, targetDir, cancellation });
+          }
           break;
         case "architect":
-          result = await this.runSingleAgent("architect", { ...opts, roleId });
+          result = await this.runSingleAgent("architect", { ...opts, roleId, cancellation });
           break;
         case "software-engineer":
-          result = await this.runSoftwareEngineer({ ...opts, targetDir });
+          result = await this.runSoftwareEngineer({ ...opts, targetDir, cancellation });
           break;
         case "debugger":
-          result = await this.runSingleAgent("debugger", { ...opts, roleId });
+          result = await this.runSingleAgent("debugger", { ...opts, roleId, cancellation, runId });
           break;
         case "qa-engineer":
-          result = await this.runQaEngineer(opts);
+          result = await this.runQaEngineer({ ...opts, cancellation });
           break;
         case "code-reviewer":
-          result = await this.runSingleAgent("reviewer", { ...opts, roleId });
+          result = await this.runSingleAgent("reviewer", { ...opts, roleId, cancellation });
           break;
         default:
           throw new Error(`Unknown catalog role: ${roleId}`);
       }
     } catch (error: any) {
+      if (isRunCancelledError(error)) {
+        this.finishPromptGraph(runId, initialGraph, "skipped", "Cancelled by user.");
+        this.cancellations.delete(runId);
+        return { result: "Run cancelled by user.", taskGraph: initialGraph };
+      }
       this.finishPromptGraph(runId, initialGraph, "failed", error?.message ?? String(error));
+      this.cancellations.delete(runId);
       throw error;
+    }
+    if (cancellation.cancelled) {
+      this.finishPromptGraph(runId, initialGraph, "skipped", "Cancelled by user.");
+      this.cancellations.delete(runId);
+      return { result: "Run cancelled by user.", taskGraph: initialGraph };
     }
     if (!result.taskGraph) {
       this.finishPromptGraph(runId, initialGraph, "done", "Prompt completed.", result.result);
@@ -252,6 +642,10 @@ export class AgentHost implements vscode.Disposable {
       // right moment to offer the generated project.
       this.maybeOfferGeneratedProject();
     }
+    this.persistHook?.();
+    this.cancellations.delete(runId);
+    this.settledDecisions.delete(runId);
+    this.questions.finishRun(runId);
     return result;
   }
 
@@ -543,6 +937,11 @@ export class AgentHost implements vscode.Disposable {
       throw new Error("No paused agent run is waiting for approval.");
     }
     this.pendingApprovalContinuation = undefined;
+    this.persistHook?.();
+    const cancellation = this.cancellations.get(continuation.runId);
+    if (cancellation?.cancelled) {
+      throw new Error("Run cancelled by user.");
+    }
     onProgress?.("resuming", "Changes approved; resuming verification…");
     this.audit.log("agent", "Approval received; resuming paused run with Verifier");
 
@@ -557,6 +956,7 @@ export class AgentHost implements vscode.Disposable {
     // know whether the applied edits compile. Ask them before spending a
     // model call or asking the user to approve running commands.
     const diagnosticsRemediation = await this.proposeDiagnosticsRemediation(continuation, onProgress);
+    cancellation?.throwIfCancelled();
     if (diagnosticsRemediation) {
       if (verifierNode) {
         verifierNode.status = "failed";
@@ -574,6 +974,7 @@ export class AgentHost implements vscode.Disposable {
         conversationHistory: continuation.conversationHistory,
         onProgress,
         instance: verifierNode ? this.toAgentInstance(verifierNode) : undefined,
+        cancellation,
       });
       if (verifierNode) {
         verifierNode.status = "done";
@@ -585,6 +986,7 @@ export class AgentHost implements vscode.Disposable {
       // Verification is done and no remediation was proposed — the run is
       // now genuinely over, so the deferred project offer (if any) can show.
       this.maybeOfferGeneratedProject();
+      this.cancellations.delete(continuation.runId);
       return {
         result: `${appliedOriginal}\n\n---\n\n## Post-approval continuation\n${verification.result}`,
         diffs: continuation.diffs?.map((diff) => ({ ...diff, approved: true })),
@@ -592,6 +994,15 @@ export class AgentHost implements vscode.Disposable {
         taskGraph: continuation.taskGraph,
       };
     } catch (error: any) {
+      if (isRunCancelledError(error) || /cancelled by user/i.test(String(error?.message ?? error))) {
+        if (verifierNode) {
+          verifierNode.status = "skipped";
+          verifierNode.logs.push("Cancelled by user.");
+          this.nodeUpdateEmitter.fire({ runId: continuation.runId, node: verifierNode });
+        }
+        this.cancellations.delete(continuation.runId);
+        return { result: "Run cancelled by user.", taskGraph: continuation.taskGraph };
+      }
       if (verifierNode) {
         verifierNode.status = "failed";
         verifierNode.logs.push(String(error?.message ?? error));
@@ -695,6 +1106,7 @@ export class AgentHost implements vscode.Disposable {
       files: remediation.files,
       taskGraph: continuation.taskGraph,
     };
+    this.persistHook?.();
 
     return {
       result,
@@ -771,6 +1183,7 @@ export class AgentHost implements vscode.Disposable {
       files: remediation.files,
       taskGraph: continuation.taskGraph,
     };
+    this.persistHook?.();
     this.audit.log("agent", `Runtime remediation proposed ${remediationDiffs.length} file change(s); awaiting approval`);
     return {
       result: remediationResult,
@@ -801,6 +1214,7 @@ export class AgentHost implements vscode.Disposable {
     onProgress?: (phase: string, message: string) => void;
     conversationHistory?: ConversationTurn[];
     targetDir?: string;
+    cancellation?: RunCancellation;
   }) {
     const hasWorkspace = (vscode.workspace.workspaceFolders?.length ?? 0) > 0;
     const explicitlyNew = this.isExplicitNewProjectRequest(opts.prompt);
@@ -813,6 +1227,7 @@ export class AgentHost implements vscode.Disposable {
     modelOverride?: ModelConfig;
     onProgress?: (phase: string, message: string) => void;
     conversationHistory?: ConversationTurn[];
+    cancellation?: RunCancellation;
   }) {
     const testResult = await this.runSingleAgent("test", { ...opts, roleId: "qa-engineer" });
     const verifyPrompt = `Verify the project for this QA request:\n${opts.prompt}`;
@@ -840,6 +1255,9 @@ export class AgentHost implements vscode.Disposable {
       conversationHistory?: ConversationTurn[];
       roleId?: CatalogAgentId;
       instance?: AgentInstance;
+      cancellation?: RunCancellation;
+      runId?: string;
+      nodeGuard?: { pause: () => void; resume: () => void };
     }
   ): Promise<{ result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string }> {
     const maxRecoveryAttempts = Math.max(
@@ -850,6 +1268,7 @@ export class AgentHost implements vscode.Disposable {
     let lastError: unknown;
     for (let attempt = 0; attempt <= maxRecoveryAttempts; attempt++) {
       try {
+        opts.cancellation?.throwIfCancelled();
         return await this.runSingleAgentAttempt(agentId, { ...opts, prompt: attemptPrompt });
       } catch (error: any) {
         lastError = error;
@@ -907,6 +1326,9 @@ ${buildRecoveryGuidance(failure)}`;
       conversationHistory?: ConversationTurn[];
       roleId?: CatalogAgentId;
       instance?: AgentInstance;
+      cancellation?: RunCancellation;
+      runId?: string;
+      nodeGuard?: { pause: () => void; resume: () => void };
     }
   ): Promise<{ result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string }> {
     const config = this.agents.get(agentId);
@@ -922,7 +1344,8 @@ ${buildRecoveryGuidance(failure)}`;
       this.permissions,
       config.tools,
       opts.instance,
-      opts.targetDir
+      opts.targetDir,
+      opts.cancellation
     );
     const bus = opts.bus ?? new AgentMessageBus(this.audit);
     const ctx: AgentRunContext = {
@@ -941,8 +1364,13 @@ ${buildRecoveryGuidance(failure)}`;
       conversationHistory: opts.conversationHistory,
       roleId: opts.roleId,
       instance: opts.instance,
+      cancellation: opts.cancellation,
+      askUser: opts.runId
+        ? this.buildAskUser(opts.runId, opts.instance, opts.nodeGuard, opts.onProgress)
+        : undefined,
+      settledDecisions: opts.runId ? this.settledDecisions.get(opts.runId) : undefined,
       delegate: (targetId, targetPrompt) =>
-        this.runSingleAgent(targetId, { prompt: targetPrompt, onProgress: opts.onProgress, bus })
+        this.runSingleAgent(targetId, { prompt: targetPrompt, onProgress: opts.onProgress, bus, cancellation: opts.cancellation })
           .then((r) => r.result),
     };
 
@@ -1142,35 +1570,76 @@ ${buildRecoveryGuidance(failure)}`;
     return /\b(create|build|generate|scaffold|start)\b[\s\S]{0,80}\b(app|application|project|service|api|package|library|website|site)\b/i.test(prompt);
   }
 
+  /**
+   * Classify the prompt's intent: heuristics first, one small model call
+   * for the ambiguous rest. Failures return undefined and the caller keeps
+   * the historical routing — classification is an optimization, not a gate.
+   */
+  private async classifyPromptIntent(
+    opts: { prompt: string; onProgress?: (phase: string, message: string) => void; conversationHistory?: ConversationTurn[] },
+    cancellation: RunCancellation
+  ): Promise<PromptIntent | undefined> {
+    const enabled = vscode.workspace.getConfiguration("aiCodingOS.agents").get<boolean>("intentRouting", true);
+    if (!enabled) return undefined;
+    try {
+      const followUp = !!(
+        this.lastTargetDir && opts.conversationHistory?.some((turn) => turn.content.includes(this.lastTargetDir!))
+      );
+      const decision = await classifyIntent(
+        opts.prompt,
+        {
+          hasWorkspace: (vscode.workspace.workspaceFolders?.length ?? 0) > 0,
+          followUpToGeneratedProject: followUp,
+        },
+        async (system, user) => {
+          cancellation.throwIfCancelled();
+          const { config } = await this.modelRouter.resolveDefault();
+          const client = await this.llmFactory.getClient(config);
+          const call = client.completeWithSystem
+            ? client.completeWithSystem(system, user, { ...config, maxTokens: 8, temperature: 0 }, cancellation.signal)
+            : client.complete(`${system}\n\n---\n\n${user}`, { ...config, maxTokens: 8, temperature: 0 }, undefined, cancellation.signal);
+          return call;
+        }
+      );
+      this.audit.log("agent", `Intent: ${decision.intent} (${decision.source})`);
+      if (decision.source !== "heuristic") {
+        opts.onProgress?.("routing", `Request classified as ${decision.intent}`);
+      }
+      return decision.intent;
+    } catch (e: any) {
+      if (isRunCancelledError(e)) throw e;
+      this.audit.log("agent", `Intent classification failed (${e?.message ?? e}); using default routing`);
+      return undefined;
+    }
+  }
+
   private rememberTargetDir(targetDir: string): void {
     this.lastTargetDir = targetDir;
     void this.ctx.workspaceState.update("aiCodingOS.lastTargetDir", targetDir);
   }
 
-  /** Select a separate target folder before planning a new project. */
-  private async promptForNewProjectTarget(prompt: string): Promise<string | undefined> {
+  /**
+   * Collect the new project's location, name, and any extra requirements.
+   *
+   * A proper form in the editor area rather than two stacked quick inputs:
+   * those appear at the top of the window away from where the user is
+   * reading, showed no resulting path, and never warned about generating
+   * into a folder that already had files in it.
+   */
+  private async promptForNewProjectTarget(
+    prompt: string
+  ): Promise<{ targetDir: string; additionalRequirements?: string; decisions?: Record<string, string> } | undefined> {
     const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     const defaultParent = workspaceRoot ? path.dirname(workspaceRoot) : require("os").homedir();
-    const selected = await vscode.window.showOpenDialog({
-      canSelectFiles: false,
-      canSelectFolders: true,
-      canSelectMany: false,
-      defaultUri: vscode.Uri.file(defaultParent),
-      openLabel: "Select parent folder",
-      title: "AI Coding OS — Select parent folder for the new project",
+    // Choices the request left open are settled here rather than as separate
+    // mid-run questions: one screen instead of one interruption per decision.
+    const askOnForm = vscode.workspace.getConfiguration("aiCodingOS.agents").get<boolean>("allowQuestions", true);
+    return ProjectSetupPanel.show({
+      name: this.inferProjectName(prompt) ?? "new-project",
+      parentDir: defaultParent,
+      prompt,
+      decisions: askOnForm ? openDecisions(prompt) : [],
     });
-    if (!selected?.[0]) return undefined;
-    const inferred = this.inferProjectName(prompt) ?? "new-project";
-    const name = await vscode.window.showInputBox({
-      prompt: "Project folder name",
-      placeHolder: "e.g. my-full-stack-app",
-      value: inferred,
-      validateInput: (value) => {
-        if (!value.trim()) return "Name cannot be empty";
-        return /^[a-zA-Z0-9-_]+$/.test(value) ? null : "Use only letters, numbers, hyphens, and underscores";
-      },
-    });
-    return name ? vscode.Uri.joinPath(selected[0], name).fsPath : undefined;
   }
 
   private inferProjectName(prompt: string): string | undefined {
@@ -1189,15 +1658,19 @@ ${buildRecoveryGuidance(failure)}`;
     conversationHistory?: ConversationTurn[];
     roleId?: CatalogAgentId;
     targetDir?: string;
+    cancellation: RunCancellation;
   }): Promise<{ result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string }> {
     // Create a shared message bus for this run — all agents communicate through it
     const bus = new AgentMessageBus(this.audit);
     this.busEmitter.fire({ runId: opts.runId, bus });
 
-    // 1. Architect builds the graph (with access to the bus)
+    // 1. Architect builds the graph (with access to the bus).
+    //    The architect gets askUser: plan time is the cheapest moment to
+    //    settle a design question — one batch beats six interruptions
+    //    spread across a ten-minute run.
     let architectResult;
     try {
-      architectResult = await this.runSingleAgent("architect", { ...opts, bus });
+      architectResult = await this.runSingleAgent("architect", { ...opts, bus, cancellation: opts.cancellation, runId: opts.runId });
     } catch (e: any) {
       const msg = e?.message ?? String(e);
       this.audit.log("agent", `Architect pipeline FAILED: ${msg}`);
@@ -1219,8 +1692,11 @@ ${buildRecoveryGuidance(failure)}`;
 
     // Defend against planner variance: an explicit new-project request must
     // always enter the Scaffold flow, even if a model focused on the current
-    // workspace and emitted only refactor nodes.
-    if (this.isExplicitNewProjectRequest(opts.prompt) && !taskGraph.nodes.some((node) => node.agentId === "scaffold")) {
+    // workspace and emitted only refactor nodes. Gated on targetDir: the
+    // folder picker only ran when this run was actually classified as a
+    // new project, so a regex match alone (a follow-up quoting the original
+    // request, a pasted build error) must not inject a scaffold here.
+    if (opts.targetDir && this.isExplicitNewProjectRequest(opts.prompt) && !taskGraph.nodes.some((node) => node.agentId === "scaffold")) {
       const scaffoldId = `node-scaffold-${Date.now()}`;
       taskGraph.nodes.unshift({
         id: scaffoldId,
@@ -1312,8 +1788,35 @@ ${buildRecoveryGuidance(failure)}`;
     this.normalizeParallelWorkerScopes(taskGraph, opts.targetDir);
     this.removeRedundantDependencies(taskGraph);
 
-    // 1.7. Fire the task graph event AFTER all graph manipulation is complete,
-    //      so the flow graph shows the final graph (not the raw Architect output).
+    try {
+      return await this.executeGraphAndSummarize(opts, taskGraph, bus);
+    } finally {
+      bus.dispose();
+    }
+  }
+
+  /**
+   * Execute a prepared task graph and build the run summary.
+   *
+   * Shared by the first pass (runArchitectPipeline) and retryFromNode: on a
+   * retry the graph arrives with its successful nodes still "done", the
+   * executor skips them, and their retained outputs are replayed into the
+   * prompts of the re-run subtree exactly as on the first pass.
+   */
+  private async executeGraphAndSummarize(
+    opts: {
+      runId: string;
+      prompt: string;
+      onProgress?: (phase: string, message: string) => void;
+      conversationHistory?: ConversationTurn[];
+      targetDir?: string;
+      cancellation: RunCancellation;
+    },
+    taskGraph: TaskGraph,
+    bus: AgentMessageBus
+  ): Promise<{ result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph; targetDir?: string }> {
+    // Fire the task graph event AFTER all graph manipulation is complete,
+    // so the flow graph shows the final graph (not the raw Architect output).
     taskGraph.id = opts.runId;
     this.graphEmitter.fire({ runId: opts.runId, graph: taskGraph });
     this.currentNodes = taskGraph.nodes;
@@ -1321,19 +1824,37 @@ ${buildRecoveryGuidance(failure)}`;
     this.executor.setNodeUpdateCallback((node) => {
       this.nodeUpdateEmitter.fire({ runId: opts.runId, node });
     });
-    opts.onProgress?.("executing", `Executing ${taskGraph.nodes.length} task graph nodes…`);
+    const pendingCount = taskGraph.nodes.filter((n) => n.status === "pending").length;
+    opts.onProgress?.("executing", `Executing ${pendingCount} task graph node(s)…`);
 
-    // 2. Execute each node via the TaskGraphExecutor
-    //    All nodes share the same bus, so agents can talk to each other.
+    // Execute each node via the TaskGraphExecutor.
+    // All nodes share the same bus, so agents can talk to each other.
     const allDiffs: DiffEntry[] = [];
     const allFiles: FileCreation[] = [];
     const outputs = new Map<string, string>();
     const logs: string[] = [];
     let scaffoldTargetDir: string | undefined = opts.targetDir;
+    // On a retry, completed nodes carry their first-pass outputs — replay
+    // them so downstream prompts see the same upstream results as before.
+    for (const node of taskGraph.nodes) {
+      if (node.status === "done" && typeof node.outputs?.text === "string") {
+        outputs.set(node.id, node.outputs.text);
+      }
+    }
+
+    // A single wedged worker must not stall the whole run: each node gets
+    // its own deadline chained to the run's cancellation. A timeout fails
+    // ONE node (its dependents are skipped, and it can be retried); it is
+    // deliberately not a run cancellation.
+    const nodeTimeoutMs = Math.max(
+      0,
+      vscode.workspace.getConfiguration("aiCodingOS.agents").get<number>("nodeTimeoutMs", 600000)
+    );
 
     this.validateTaskGraph(taskGraph);
 
     await this.executor.execute(taskGraph, async (node) => {
+      opts.cancellation.throwIfCancelled();
       const nodeAgentId = node.agentId as AgentId;
       const instance = this.toAgentInstance(node);
       const nodePrompt = typeof node.inputs?.prompt === "string" ? node.inputs.prompt : "";
@@ -1347,15 +1868,35 @@ ${buildRecoveryGuidance(failure)}`;
         if (upstream) prompt = `Upstream results:\n${upstream}\n\n---\n\nTask:\n${prompt}`;
       }
       opts.onProgress?.("executing", `Running ${instance.displayName}…`);
-      const res = await this.runSingleAgent(nodeAgentId, {
-        prompt,
-        onProgress: opts.onProgress,
-        bus,
-        targetDir: scaffoldTargetDir,
-        roleId: instance.roleId,
-        instance,
-        conversationHistory: opts.conversationHistory,
-      });
+      const nodeGuard = childCancellation(opts.cancellation, nodeTimeoutMs);
+      let res;
+      try {
+        res = await this.runSingleAgent(nodeAgentId, {
+          prompt,
+          onProgress: opts.onProgress,
+          bus,
+          targetDir: scaffoldTargetDir,
+          roleId: instance.roleId,
+          instance,
+          conversationHistory: opts.conversationHistory,
+          cancellation: nodeGuard.cancellation,
+          // Enables askUser for this worker, and lets a question pause the
+          // node's deadline instead of racing it.
+          runId: opts.runId,
+          nodeGuard,
+        });
+      } catch (error: any) {
+        // A node-level timeout must fail this node, not cancel the run —
+        // rethrowing the cancellation error would abort every sibling.
+        if (nodeGuard.timedOut() && !opts.cancellation.cancelled) {
+          const seconds = Math.round(nodeTimeoutMs / 1000);
+          this.audit.log("agent", `Node ${node.id} (${instance.displayName}) timed out after ${seconds}s`);
+          throw new Error(`Timed out after ${seconds}s (aiCodingOS.agents.nodeTimeoutMs). Use "Retry from here" in the Flow Graph to run it again.`);
+        }
+        throw error;
+      } finally {
+        nodeGuard.dispose();
+      }
       outputs.set(node.id, res.result);
       if (res.targetDir) {
         scaffoldTargetDir = res.targetDir;
@@ -1377,7 +1918,7 @@ ${buildRecoveryGuidance(failure)}`;
       if ((res.diffs?.length ?? 0) === 0 && (res.files?.length ?? 0) === 0) {
         node.logs.push("no file changes produced");
       }
-    });
+    }, opts.cancellation);
 
     // 3. Guardrails validate the combined diff set
     //    Skip if any scaffold node exists (scaffold already wrote files
@@ -1512,8 +2053,32 @@ ${buildRecoveryGuidance(failure)}`;
       }
     }
 
-    bus.dispose();
+    // Retain what a retry needs. Node outputs live on the graph nodes, so a
+    // failed node can be re-run against its siblings' real first-pass work.
+    if (taskGraph.nodes.some((n) => n.status === "failed" || n.status === "skipped")) {
+      this.retryableRuns.set(opts.runId, {
+        prompt: opts.prompt,
+        conversationHistory: opts.conversationHistory,
+        targetDir: scaffoldTargetDir,
+        taskGraph,
+      });
+      this.pruneRetryableRuns();
+    } else {
+      this.retryableRuns.delete(opts.runId);
+    }
+    this.persistHook?.();
+
     return { result: summary, diffs: allDiffs, files: allFiles, taskGraph, targetDir: scaffoldTargetDir };
+  }
+
+  /** Keep only the most recent retryable runs; this is session state, not a database. */
+  private pruneRetryableRuns(): void {
+    const MAX = 5;
+    while (this.retryableRuns.size > MAX) {
+      const oldest = this.retryableRuns.keys().next().value;
+      if (oldest === undefined) break;
+      this.retryableRuns.delete(oldest);
+    }
   }
 
   /** Create a concise, actionable developer handoff from worker output and changed manifests. */

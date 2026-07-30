@@ -23,6 +23,55 @@ describe("hasEditorSignal", () => {
       true
     );
   });
+  it("is true with only uncommitted git changes", () => {
+    assert.equal(hasEditorSignal(state({ gitChanges: [{ filePath: "a.ts", status: "modified" }] })), true);
+  });
+});
+
+describe("git changes signal", () => {
+  it("renders the working set in the prompt section", () => {
+    const text = formatEditorState(
+      state({
+        gitChanges: [
+          { filePath: "src/api.ts", status: "modified" },
+          { filePath: "src/new.ts", status: "untracked" },
+        ],
+      })
+    );
+    assert.match(text, /Uncommitted changes/);
+    assert.match(text, /src\/api\.ts \(modified\)/);
+    assert.match(text, /src\/new\.ts \(untracked\)/);
+  });
+
+  it("caps the number of listed changes", () => {
+    const many = Array.from({ length: 40 }, (_, i) => ({ filePath: `f${i}.ts`, status: "modified" }));
+    const s = clampEditorState(state({ gitChanges: many }));
+    assert.ok(s.gitChanges!.length <= 20);
+  });
+
+  it("boosts changed files in ranking, below the active file", () => {
+    const boost = editorStateBoost(
+      state({
+        activeFile: "src/active.ts",
+        gitChanges: [{ filePath: "src/changed.ts", status: "modified" }],
+      })
+    );
+    const active = boost("/repo/src/active.ts");
+    const changed = boost("/repo/src/changed.ts");
+    const cold = boost("/repo/src/cold.ts");
+    assert.ok(active > changed, "active file outranks a changed file");
+    assert.ok(changed > cold, "changed file outranks a cold file");
+  });
+
+  it("stacks the change boost with the open-tab boost", () => {
+    const boost = editorStateBoost(
+      state({
+        openFiles: ["src/both.ts"],
+        gitChanges: [{ filePath: "src/both.ts", status: "modified" }],
+      })
+    );
+    assert.equal(boost("/repo/src/both.ts"), 9); // 5 (open) + 4 (changed)
+  });
 });
 
 describe("clampEditorState", () => {

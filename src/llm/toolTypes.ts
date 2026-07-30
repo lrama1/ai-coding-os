@@ -35,6 +35,8 @@ export interface ToolLoopOptions {
   maxTurns: number;
   /** Observability hook, called once per model turn. */
   onTurn?(info: { turn: number; text: string; calls: ToolCall[] }): void;
+  /** Run-level stop signal; aborts the in-flight provider request. */
+  signal?: AbortSignal;
 }
 
 export interface ToolLoopResult {

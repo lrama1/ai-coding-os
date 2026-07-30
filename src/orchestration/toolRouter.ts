@@ -7,6 +7,7 @@ import { ASTNode, SearchResult } from "../shared/types";
 import { IndexService } from "../indexing/indexService";
 import { AgentInstance } from "../shared/types";
 import { minimatch } from "../util/glob";
+import { RunCancellation, RunCancelledError } from "./cancellation";
 
 /**
  * ToolRouter — the only sanctioned path for agents to access the workspace.
@@ -29,7 +30,8 @@ export class ToolRouter {
     private allowedTools: string[] = ["read", "write", "search", "runCommand"],
     private instance?: AgentInstance,
     /** Generated-project root used before it becomes a VS Code workspace folder. */
-    private scopeRoot?: string
+    private scopeRoot?: string,
+    private cancellation?: RunCancellation
   ) {}
 
   /** Read a file's contents. Throws if not visible to this agent. */
@@ -123,6 +125,46 @@ export class ToolRouter {
     return out;
   }
 
+  /**
+   * Where a symbol is used: call sites that invoke it (from the call
+   * graph index) plus its declaration sites (from the symbol table).
+   * This is what lets a refactor worker see a change's blast radius
+   * instead of grepping and hoping.
+   */
+  async findUsages(name: string, limit = 50): Promise<{
+    callers: Array<{ from: string; filePath: string; line: number }>;
+    callees: Array<{ to: string; filePath: string; line: number }>;
+    declarations: Array<{ kind: string; filePath: string; line: number }>;
+  }> {
+    this.assertTool("search");
+    const callers: Array<{ from: string; filePath: string; line: number }> = [];
+    const callees: Array<{ to: string; filePath: string; line: number }> = [];
+    const declarations: Array<{ kind: string; filePath: string; line: number }> = [];
+    for (const folder of vscode.workspace.workspaceFolders ?? []) {
+      const idx = this.indexService.getProjectIndex(folder.name);
+      for (const e of await idx.graph.getCallers(name, limit)) {
+        if (this.contextManager.isVisible(this.agentId, e.filePath)) {
+          callers.push({ from: e.from, filePath: e.filePath, line: e.line });
+        }
+      }
+      for (const e of await idx.graph.getCallees(name, limit)) {
+        if (this.contextManager.isVisible(this.agentId, e.filePath)) {
+          callees.push({ to: e.to, filePath: e.filePath, line: e.line });
+        }
+      }
+      for (const s of await idx.symbols.findExact(name)) {
+        if (this.contextManager.isVisible(this.agentId, s.filePath)) {
+          declarations.push({ kind: s.kind, filePath: s.filePath, line: s.line });
+        }
+      }
+    }
+    this.audit.log(
+      "agent",
+      `${this.agentId} find_usages "${name}" → ${callers.length} caller(s), ${declarations.length} declaration(s)`
+    );
+    return { callers: callers.slice(0, limit), callees: callees.slice(0, limit), declarations };
+  }
+
   /** Call graph for a subsystem (or whole workspace). */
   async getCallGraph(subsystem?: string) {
     this.assertTool("search");
@@ -146,6 +188,7 @@ export class ToolRouter {
    * approve, deny, or allow all similar commands.
    */
   async runCommand(command: string, args: string[], cwd?: string): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    this.cancellation?.throwIfCancelled();
     this.assertTool("runCommand");
     const cmdStr = `${command} ${args.join(" ")}`;
     // Check if this command category is already approved
@@ -164,18 +207,35 @@ export class ToolRouter {
       1000,
       vscode.workspace.getConfiguration("aiCodingOS.runtimeVerification").get<number>("commandTimeoutMs", 120000)
     );
-    return new Promise((resolve) => {
-      exec(cmdStr, { cwd, maxBuffer: 10 * 1024 * 1024, timeout: timeoutMs, windowsHide: true }, (err, stdout, stderr) => {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (value: { exitCode: number; stdout: string; stderr: string }) => {
+        if (settled) return;
+        settled = true;
+        this.cancellation?.signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      };
+      const child = exec(cmdStr, { cwd, maxBuffer: 10 * 1024 * 1024, timeout: timeoutMs, windowsHide: true }, (err, stdout, stderr) => {
         const timedOut = !!err && (err as any).killed && (err as any).signal === "SIGTERM";
         if (timedOut) {
           this.audit.log("agent", `${this.agentId} command timed out after ${timeoutMs}ms: ${cmdStr}`, { cwd });
         }
-        resolve({
+        finish({
           exitCode: err ? (typeof (err as any).code === "number" ? (err as any).code : 1) : 0,
           stdout: stdout?.toString() ?? "",
           stderr: `${stderr?.toString() ?? ""}${timedOut ? `\nCommand timed out after ${timeoutMs}ms.` : ""}`,
         });
       });
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        // Stop package-manager child processes too, not merely the shell.
+        if (process.platform === "win32" && child.pid) {
+          require("child_process").exec(`taskkill /pid ${child.pid} /T /F`, () => undefined);
+        } else child.kill("SIGTERM");
+        reject(new RunCancelledError("Command cancelled by user."));
+      };
+      this.cancellation?.signal.addEventListener("abort", onAbort, { once: true });
     });
   }
 

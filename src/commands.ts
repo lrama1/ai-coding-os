@@ -4,10 +4,8 @@ import { ContextManager } from "./context/contextManager";
 import { ModelRouter } from "./llm/modelRouter";
 import { AgentHost } from "./orchestration/agentHost";
 import { PromptSidebarProvider } from "./ui/promptSidebarProvider";
-import { SettingsViewProvider } from "./ui/settingsViewProvider";
 import { FlowGraphViewProvider } from "./ui/flowGraphViewProvider";
 import { AuditLog } from "./orchestration/auditLog";
-import { ContextTreeProvider } from "./ui/contextTreeProvider";
 import { LogChannel } from "./ui/logChannel";
 
 export interface Services {
@@ -16,9 +14,7 @@ export interface Services {
   modelRouter: ModelRouter;
   agentHost: AgentHost;
   panelProvider: PromptSidebarProvider;
-  settingsViewProvider: SettingsViewProvider;
   flowGraphView: FlowGraphViewProvider;
-  contextTreeProvider: ContextTreeProvider;
   audit: AuditLog;
   logChannel: LogChannel;
 }
@@ -35,7 +31,8 @@ export class CommandHandlers {
     this.registerCommand("aiCodingOS.openKeyManagement", () => this.svc.panelProvider.openKeyManagement());
     this.registerCommand("aiCodingOS.openTaskGraph", () => this.svc.panelProvider.openTaskGraph());
     this.registerCommand("aiCodingOS.openFlowGraph", () => { this.svc.flowGraphView.openOrReveal(); });
-    this.registerCommand("aiCodingOS.openSettings", () => this.svc.settingsViewProvider.openOrReveal());    this.registerCommand("aiCodingOS.showLog", () => { this.svc.logChannel.show(false); });
+    this.registerCommand("aiCodingOS.openSettings", () => this.svc.panelProvider.revealSection("settings"));
+    this.registerCommand("aiCodingOS.showLog", () => { this.svc.logChannel.show(false); });
     // The post-scaffold notification is transient; this command is the
     // durable way to open the most recently generated project (palette:
     // "AI Coding OS: Open Generated Project").
@@ -122,7 +119,7 @@ export class CommandHandlers {
       };
       this.svc.contextManager.save(profile);
       this.svc.contextManager.setActive(profile.id);
-      this.svc.contextTreeProvider.refresh();
+      this.svc.panelProvider.refreshContextViews();
       vscode.window.showInformationMessage(`AI Coding OS: profile "${name}" created and activated.`);
     });
 
@@ -138,67 +135,14 @@ export class CommandHandlers {
       );
       if (pick) {
         this.svc.contextManager.setActive(pick.id);
-        this.svc.contextTreeProvider.refresh();
+        this.svc.panelProvider.refreshContextViews();
         vscode.window.showInformationMessage(`AI Coding OS: profile "${pick.label}" activated.`);
       }
     });
-
-    // Context tree item commands
-    this.ctx.subscriptions.push(
-      vscode.commands.registerCommand("aiCodingOS.contextToggle", (item: any) => {
-        const checked = item.checkboxState === vscode.TreeItemCheckboxState.Checked;
-        this.svc.contextTreeProvider.togglePath(item.fsPath, checked);
-      })
-    );
-
-    this.ctx.subscriptions.push(
-      vscode.commands.registerCommand("aiCodingOS.contextExclude", (item: any) => {
-        const profile = this.svc.contextManager.getActive();
-        if (!profile) {
-          vscode.window.showWarningMessage("Create a context profile first.");
-          return;
-        }
-        const vscode2 = require("vscode");
-        const rel = vscode2.workspace.getWorkspaceFolder(vscode2.Uri.file(item.fsPath));
-        // Toggle exclusion
-        const relPath = rel
-          ? require("path").relative(rel.uri.fsPath, item.fsPath).replace(/\\/g, "/")
-          : item.fsPath;
-        if (profile.excluded.includes(relPath)) {
-          profile.excluded = profile.excluded.filter((g) => g !== relPath);
-        } else {
-          profile.excluded.push(relPath);
-        }
-        this.svc.contextManager.save(profile);
-        this.svc.contextTreeProvider.refresh();
-      })
-    );
-
-    this.ctx.subscriptions.push(
-      vscode.commands.registerCommand("aiCodingOS.contextSetAgentVisibility", async (item: any) => {
-        const profile = this.svc.contextManager.getActive();
-        if (!profile) {
-          vscode.window.showWarningMessage("Create a context profile first.");
-          return;
-        }
-        const agents = this.svc.agentHost.list();
-        const picks = await vscode.window.showQuickPick(
-          agents.map((a) => ({ label: a.displayName, id: a.id, picked: false })),
-          { placeHolder: "Select agents to restrict to this folder", canPickMany: true }
-        );
-        if (!picks) return;
-        const rel = require("path").relative(
-          require("vscode").workspace.getWorkspaceFolder(require("vscode").Uri.file(item.fsPath)).uri.fsPath,
-          item.fsPath
-        ).replace(/\\/g, "/");
-        for (const p of picks) {
-          const cur = profile.agentVisibility[p.id] ?? [];
-          if (!cur.includes(rel)) cur.push(rel);
-          profile.agentVisibility[p.id] = cur;
-        }
-        this.svc.contextManager.save(profile);
-      })
-    );
+    // The old context tree-item commands (contextToggle/contextExclude/
+    // contextSetAgentVisibility) are gone with the native tree — the
+    // Context accordion section posts context-toggle messages instead,
+    // and per-agent visibility is edited in the Context Picker tab.
 
     // Navigation commands
     this.registerCommand("aiCodingOS.runNavigation", async () => {

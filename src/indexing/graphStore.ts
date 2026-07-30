@@ -74,6 +74,24 @@ export class GraphStore implements IDisposable {
     return { edges };
   }
 
+  /** Call sites that invoke `callee` — the callers of a function. Indexed lookup. */
+  async getCallers(callee: string, limit = 100): Promise<CallEdge[]> {
+    const db = await this.ensure();
+    return db.all<CallEdge>(
+      "SELECT caller as `from`, callee as `to`, filePath, line FROM call_edges WHERE callee = ? LIMIT ?",
+      [callee, limit]
+    );
+  }
+
+  /** Functions that `caller` invokes — what a function depends on. Indexed lookup. */
+  async getCallees(caller: string, limit = 100): Promise<CallEdge[]> {
+    const db = await this.ensure();
+    return db.all<CallEdge>(
+      "SELECT caller as `from`, callee as `to`, filePath, line FROM call_edges WHERE caller = ? LIMIT ?",
+      [caller, limit]
+    );
+  }
+
   async clear(): Promise<void> {
     const db = await this.ensure();
     db.exec("DELETE FROM call_edges; DELETE FROM imports;");

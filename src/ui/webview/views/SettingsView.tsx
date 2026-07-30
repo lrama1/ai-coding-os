@@ -68,7 +68,10 @@ export function SettingsView() {
   const [saved, setSaved] = React.useState(false);
 
   React.useEffect(() => {
-    vscode?.postMessage({ type: "webview-ready" });
+    // Only request settings — NOT webview-ready. This view now mounts
+    // lazily inside the sidebar accordion, and webview-ready triggers the
+    // host's full initial state including session-restored, which would
+    // clobber the live Chat transcript when Settings is first expanded.
     vscode?.postMessage({ type: "request-settings" });
   }, [vscode]);
 

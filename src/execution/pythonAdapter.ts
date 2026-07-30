@@ -1,6 +1,23 @@
 import * as fs from "fs";
 import * as path from "path";
-import { LanguageAdapter, RunTestOptions, TestExecutionResult, StackTrace, TestCase } from "./types";
+import {
+  DiagnosticRule,
+  LanguageAdapter,
+  ParsedDiagnosticFields,
+  RunTestOptions,
+  RuntimeCommandContext,
+  StackCommand,
+  TestExecutionResult,
+  StackTrace,
+  TestCase,
+} from "./types";
+
+/** mypy / pyright: "app/main.py:12:5: error: Incompatible types" */
+const PY_CHECKER = /^(.+?\.pyi?):(\d+):(?:(\d+):)?\s*(error|warning|note)\s*:\s*(.*)$/;
+/** Traceback and compileall: 'File "./app/main.py", line 12' */
+const PY_FILE = /^\s*File "(.+?)", line (\d+)/;
+/** The exception line that follows it: "SyntaxError: invalid syntax" */
+const PY_EXCEPTION = /^([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Warning))\s*:\s*(.*)$/;
 
 /**
  * PythonAdapter — runs tests for Python projects using pytest.
@@ -13,6 +30,13 @@ import { LanguageAdapter, RunTestOptions, TestExecutionResult, StackTrace, TestC
  */
 export class PythonAdapter implements LanguageAdapter {
   readonly language = "python";
+  readonly tier = "executed" as const;
+  readonly projectMarkers = ["requirements.txt", "pyproject.toml"] as const;
+  readonly indexableExtensions = [".py", ".pyi", ".pyw"] as const;
+  readonly excludedDirNames = [
+    ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    "site-packages", ".eggs",
+  ] as const;
 
   async detectEnvironment(cwd: string): Promise<number> {
     // Check for pytest config / requirements
@@ -71,6 +95,99 @@ export class PythonAdapter implements LanguageAdapter {
         "-v",
       ],
     };
+  }
+
+  /**
+   * Install requirements (when allowed), then byte-compile everything.
+   * `compileall` is the closest thing Python has to a compile gate and
+   * catches every syntax error without executing app code.
+   */
+  buildRuntimeCommands(ctx: RuntimeCommandContext): StackCommand[] {
+    const commands: StackCommand[] = [];
+    if (ctx.installDependencies && ctx.fs.exists(path.join(ctx.cwd, "requirements.txt"))) {
+      commands.push({ command: "python", args: ["-m", "pip", "install", "-r", "requirements.txt"] });
+    }
+    commands.push({ command: "python", args: ["-m", "compileall", "-q", "."] });
+    return commands;
+  }
+
+  installCommand(cwd: string, sfs: import("./types").StackFs): StackCommand | undefined {
+    if (sfs.exists(path.join(cwd, "requirements.txt"))) {
+      return { command: "python", args: ["-m", "pip", "install", "-r", "requirements.txt"] };
+    }
+    if (sfs.exists(path.join(cwd, "pyproject.toml"))) {
+      return { command: "python", args: ["-m", "pip", "install", "-e", "."] };
+    }
+    return undefined;
+  }
+
+  diagnosticRules(): DiagnosticRule[] {
+    // Tracebacks and compileall print the LOCATION first and the exception
+    // last, so the file rule stashes state that the exception rule consumes.
+    let pending: { filePath: string; line: number } | undefined;
+    return [
+      {
+        source: "python",
+        priority: 20,
+        match: (line): ParsedDiagnosticFields | undefined => {
+          const m = line.match(PY_CHECKER);
+          if (!m) return undefined;
+          pending = undefined;
+          const [, filePath, lineNo, colNo, severity, message] = m;
+          // "note:" lines annotate the previous error; not failures.
+          if (severity === "note") return undefined;
+          return {
+            filePath: filePath.trim(),
+            line: Number(lineNo),
+            column: colNo ? Number(colNo) : 1,
+            severity: severity.toLowerCase() === "warning" ? "warning" : "error",
+            message: message.trim(),
+          };
+        },
+      },
+      {
+        source: "python",
+        priority: 40,
+        match: (line): ParsedDiagnosticFields | undefined => {
+          const file = line.match(PY_FILE);
+          if (file) {
+            pending = { filePath: file[1].trim(), line: Number(file[2]) };
+            return undefined;
+          }
+          const err = line.match(PY_EXCEPTION);
+          if (err && pending) {
+            const at = pending;
+            pending = undefined;
+            return {
+              filePath: at.filePath,
+              line: at.line,
+              column: 1,
+              severity: "error",
+              message: `${err[1]}: ${err[2]}`.trim(),
+            };
+          }
+          return undefined;
+        },
+        // Unrelated output between the location and the exception means they
+        // are not the same failure.
+        reset: () => {
+          pending = undefined;
+        },
+      },
+    ];
+  }
+
+  missingDependencyPatterns(): RegExp[] {
+    return [
+      /no module named ['"]([^'"]+)['"]/i,
+      /cannot find implementation or library stub for module named ['"]([^'"]+)['"]/i,
+    ];
+  }
+
+  /** Python submodules reduce to the installable package: "pkg.mod" → "pkg". */
+  normalizeDependencyName(specifier: string): string | undefined {
+    if (specifier.includes(".") && !specifier.includes("/")) return specifier.split(".")[0];
+    return undefined;
   }
 
   parseExecutionResult(stdout: string, stderr: string, exitCode: number, durationMs: number): TestExecutionResult {
