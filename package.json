@@ -158,6 +158,31 @@
     "configuration": {
       "title": "AI Coding OS",
       "properties": {
+        "aiCodingOS.autocomplete.enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable inline ghost-text code completions powered by the configured LLM."
+        },
+        "aiCodingOS.autocomplete.model": {
+          "type": "string",
+          "default": "",
+          "description": "Optional dedicated model for autocomplete, e.g. 'openrouter:openai/gpt-4o-mini'. Empty uses the extension default model. A fast, cheap model is recommended."
+        },
+        "aiCodingOS.autocomplete.debounceMs": {
+          "type": "number",
+          "default": 300,
+          "description": "Pause in typing (ms) before an autocomplete request is sent."
+        },
+        "aiCodingOS.autocomplete.timeoutMs": {
+          "type": "number",
+          "default": 8000,
+          "description": "Maximum time (ms) to wait for an autocomplete response before giving up."
+        },
+        "aiCodingOS.autocomplete.maxTokens": {
+          "type": "number",
+          "default": 256,
+          "description": "Maximum tokens in an autocomplete response."
+        },
         "aiCodingOS.indexing.debounceMs": {
           "type": "number",
           "default": 400,

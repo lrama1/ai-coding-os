@@ -20,6 +20,7 @@ import { deserializeRunState, markInterruptedNodes, serializeRunState } from "./
 import { exportGenerationRecords, importGenerationRecords } from "./execution/generationContext";
 import { ChatSessionStore } from "./ui/chatSessionStore";
 import { ProjectSetupPanel } from "./ui/projectSetupPanel";
+import { AutocompleteProvider } from "./autocomplete/inlineCompletionProvider";
 
 export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
   const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "";
@@ -237,6 +238,17 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
     logChannel,
   });
   commands.register();
+
+  // Inline ghost-text autocomplete (Tier 1). Off by default — enable with
+  // aiCodingOS.autocomplete.enabled. Reuses the agent model routing so an
+  // env-key provider override applies here too.
+  const autocomplete = new AutocompleteProvider(modelRouter, llmFactory, (msg) =>
+    logChannel.appendLine(msg)
+  );
+  ctx.subscriptions.push(
+    autocomplete,
+    vscode.languages.registerInlineCompletionItemProvider({ pattern: "**" }, autocomplete)
+  );
 
   // Auto-index on startup
   if (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
