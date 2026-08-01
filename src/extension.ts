@@ -270,6 +270,24 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
   }).catch(() => {
     // ignore — detection is best-effort
   });
+
+  // Scan the environment for known API keys (presence only — values are
+  // never logged) so the Settings BYOK section and Key Management view can
+  // show which providers are usable out of the box. Consent is enforced
+  // inside scanEnvKeys (aiCodingOS.envScan.enabled, default on; a one-time
+  // modal with an "Always Allow" option if the user disabled it).
+  modelRouter.scanEnvKeys().then((keys) => {
+    const present = keys.filter((k) => k.present);
+    if (present.length > 0) {
+      audit.log(
+        "model",
+        `Environment scan found API key(s): ${present.map((k) => k.envVar).join(", ")}. Agents will route through ${present[0].provider}.`
+      );
+    }
+    sidebarProvider.broadcastDetectedKeys();
+  }).catch(() => {
+    // ignore — scanning is best-effort
+  });
 }
 
 export function deactivate(): void {

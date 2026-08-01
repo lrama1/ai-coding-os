@@ -4,10 +4,11 @@ import type { HostMessage, AgentConfig, CatalogAgentDefinition } from "../../../
 
 /**
  * Agents section of the sidebar accordion. Replaces the native
- * AgentsTreeProvider tree view: roles first (with their effective
- * provider/model after env-key overrides), then workers. The full editor
- * still lives in the Agent Config tab — this section is a status list
- * plus the door to it.
+ * AgentsTreeProvider tree view: personas first (the user-facing roles, each
+ * linked to its default worker and effective model after env-key overrides),
+ * then workers (the internal engines where models and limits are actually
+ * configured). The full editor still lives in the Agent Config tab — this
+ * section is a status list plus the door to it.
  */
 export function AgentsSection() {
   const vscode = useVsCodeApi();
@@ -43,20 +44,33 @@ export function AgentsSection() {
 
   return (
     <div className="embedded-view">
-      <div className="section-subtitle muted">Roles</div>
+      <div
+        className="section-subtitle muted"
+        title="The personas you pick in the prompt selector. Each one delegates to one or more workers below."
+      >
+        Personas — pick one to talk to
+      </div>
       <div className="agent-list">
         {roles.map((role) => {
           const worker = agents.find((a) => a.id === role.defaultWorkerId);
           const model = worker ? effectiveFor(worker.id, worker) : "";
           return (
-            <div key={role.id} className="agent-row" title={`${role.description}\nDefault worker: ${role.defaultWorkerId}`}>
+            <div key={role.id} className="agent-row" title={`${role.description}\nDelegates to worker: ${role.defaultWorkerId}`}>
               <span className="agent-name">{role.displayName}</span>
-              {model && <span className="agent-model muted">{model}</span>}
+              <span className="agent-model muted">
+                {worker && <span className="agent-worker-link">⤷ {role.defaultWorkerId}</span>}
+                {model && ` ${model}`}
+              </span>
             </div>
           );
         })}
       </div>
-      <div className="section-subtitle muted">Workers</div>
+      <div
+        className="section-subtitle muted"
+        title="The internal engines that do the work. Model, temperature, tools, and limits are configured per worker."
+      >
+        Workers — configure models & limits
+      </div>
       <div className="agent-list">
         {agents.map((a) => {
           const eff = effectiveModels[a.id];

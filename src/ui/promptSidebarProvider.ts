@@ -144,6 +144,11 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
     void this.broadcastAgents();
   }
 
+  /** Broadcast the latest detected API keys to all open webviews (Settings BYOK, Key Management). */
+  broadcastDetectedKeys(): void {
+    this.broadcast({ type: "detected-keys", keys: this.deps.modelRouter.getDetectedKeys() });
+  }
+
   openContextPicker(): void {
     if (this.contextPickerPanel) {
       this.contextPickerPanel.reveal();
@@ -364,14 +369,27 @@ export class PromptSidebarProvider implements vscode.WebviewViewProvider, vscode
         break;
       case MSG.STORE_KEY:
         await this.deps.modelRouter.storeKey(msg.provider, msg.key);
-        this.post(target, { type: "detected-keys", keys: this.deps.modelRouter.getDetectedKeys() });
+        // refreshDetectedKeys() recomputes the SecretStorage flags without
+        // requiring a fresh consent-gated env scan — posting the stale
+        // getDetectedKeys() snapshot here left the UI out of date.
+        this.post(target, { type: "detected-keys", keys: this.deps.modelRouter.refreshDetectedKeys() });
         break;
       case MSG.REMOVE_KEY:
         await this.deps.modelRouter.removeKey(msg.provider);
-        this.post(target, { type: "detected-keys", keys: this.deps.modelRouter.getDetectedKeys() });
+        this.post(target, { type: "detected-keys", keys: this.deps.modelRouter.refreshDetectedKeys() });
         break;
-      case MSG.VALIDATE_KEY:
-        this.post(target, { type: "error", message: msg.key ? "Key stored." : "Empty key." });
+      case MSG.VALIDATE_KEY: {
+        const problem = await this.deps.modelRouter.validateKey(msg.provider, msg.key);
+        this.post(target, {
+          type: "validate-key-result",
+          provider: msg.provider,
+          ok: !problem,
+          message: problem || "Key is valid.",
+        });
+        break;
+      }
+      case MSG.OPEN_KEY_MANAGEMENT:
+        this.openKeyManagement();
         break;
       case MSG.RUN_PROMPT:
         await this.handleRunPrompt(msg, target);

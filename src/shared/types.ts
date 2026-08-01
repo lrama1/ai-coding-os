@@ -327,6 +327,7 @@ export type WebviewMessage =
   | { type: "store-key"; provider: Provider; key: string }
   | { type: "remove-key"; provider: Provider }
   | { type: "validate-key"; provider: Provider; key: string }
+  | { type: "open-key-management" }
   | { type: "run-prompt"; runId: string; prompt: string; contextProfileId?: string; agentId?: CatalogAgentId; modelOverride?: ModelConfig; conversationHistory?: Array<{ role: "user" | "assistant"; content: string; agentId?: string; timestamp?: number }> }
   | { type: "cancel-run"; runId: string }
   | { type: "retry-node"; runId: string; nodeId: string }
@@ -370,6 +371,7 @@ export type HostMessage =
   | { type: "context-tree"; parentPath?: string; entries: ContextTreeEntry[] }
   | { type: "context-tree-changed" }
   | { type: "expand-section"; section: SidebarSection }
+  | { type: "validate-key-result"; provider: Provider; ok: boolean; message: string }
   | { type: "error"; runId?: string; message: string }
   | { type: "info"; message: string };
 
