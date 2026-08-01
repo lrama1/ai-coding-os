@@ -62,9 +62,45 @@ export function AgentsView() {
     vscode?.postMessage({ type: "save-agent", agent: next });
   }
 
+  /** Apply one model to every worker (and therefore every persona). */
+  function applyToAll(value: string) {
+    const model = models.find((m) => `${m.provider}:${m.modelId}` === value);
+    if (!model || agents.length === 0) return;
+    // NOTE: window.confirm() is blocked in VS Code webviews (silently
+    // returns false) — confirmation is the two-step button in ApplyAllPicker.
+    for (const agent of agents) {
+      const next = {
+        ...agent,
+        modelConfig: { ...agent.modelConfig, provider: model.provider as Provider, modelId: model.modelId },
+        modelPinned: true,
+      };
+      vscode?.postMessage({ type: "save-agent", agent: next });
+    }
+    // Reflect the change in the local list + keep the open editor row in sync.
+    setAgents((cur) =>
+      cur.map((a) => ({
+        ...a,
+        modelConfig: { ...a.modelConfig, provider: model.provider as Provider, modelId: model.modelId },
+        modelPinned: true,
+      }))
+    );
+    setSelected((cur) =>
+      cur
+        ? { ...cur, modelConfig: { ...cur.modelConfig, provider: model.provider as Provider, modelId: model.modelId }, modelPinned: true }
+        : cur
+    );
+  }
+
   return (
     <div className="app">
       <h1>Agent Configuration</h1>
+      <section className="apply-all-banner">
+        <span className="field-label">Apply to all</span>
+        <ApplyAllPicker models={models} onApply={applyToAll} disabled={agents.length === 0} />
+        <span className="muted" style={{ fontSize: 11 }}>
+          Sets one model for every worker (all personas inherit it). Click Apply, then Confirm.
+        </span>
+      </section>
       <section className="row">
         <label>
           Agent
@@ -275,6 +311,101 @@ function ModelPicker(props: {
         {filtered.length} of {models.length} models
       </span>
     </div>
+  );
+}
+
+/**
+ * ApplyAllPicker — search + select + button to push one model to every
+ * worker. Kept separate from ModelPicker because it isn't bound to a
+ * "current" value: it starts empty and only acts on explicit Apply.
+ */
+function ApplyAllPicker(props: {
+  models: AvailableModel[];
+  onApply: (value: string) => void;
+  disabled: boolean;
+}) {
+  const { models, onApply, disabled } = props;
+  const [query, setQuery] = React.useState("");
+  const [choice, setChoice] = React.useState("");
+  const [armed, setArmed] = React.useState(false);
+  const armTimer = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  // Changing the selection cancels any pending confirmation.
+  React.useEffect(() => {
+    setArmed(false);
+    if (armTimer.current) clearTimeout(armTimer.current);
+  }, [choice]);
+
+  React.useEffect(() => () => { if (armTimer.current) clearTimeout(armTimer.current); }, []);
+
+  function handleClick() {
+    if (!choice) return;
+    if (!armed) {
+      // First click arms the confirmation; it auto-disarms after 5s.
+      setArmed(true);
+      if (armTimer.current) clearTimeout(armTimer.current);
+      armTimer.current = setTimeout(() => setArmed(false), 5000);
+      return;
+    }
+    if (armTimer.current) clearTimeout(armTimer.current);
+    setArmed(false);
+    onApply(choice);
+  }
+
+  const filtered = React.useMemo(() => {
+    if (!query.trim()) return models;
+    const q = query.toLowerCase();
+    return models.filter(
+      (m) =>
+        m.displayName.toLowerCase().includes(q) ||
+        m.modelId.toLowerCase().includes(q) ||
+        m.provider.toLowerCase().includes(q)
+    );
+  }, [models, query]);
+
+  const grouped = React.useMemo(() => {
+    const out: Array<{ provider: Provider; items: AvailableModel[] }> = [];
+    const byProvider = new Map<Provider, AvailableModel[]>();
+    for (const m of filtered) {
+      const arr = byProvider.get(m.provider) ?? [];
+      arr.push(m);
+      byProvider.set(m.provider, arr);
+    }
+    for (const [provider, items] of byProvider) out.push({ provider, items });
+    return out;
+  }, [filtered]);
+
+  return (
+    <span className="apply-all-picker">
+      <input
+        type="text"
+        className="model-search"
+        placeholder="Filter models…"
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+      />
+      <select className="model-select" value={choice} onChange={(e) => setChoice(e.target.value)}>
+        <option value="">Select a model…</option>
+        {grouped.map((g) => (
+          <optgroup key={g.provider} label={providerLabel(g.provider)}>
+            {g.items.map((m) => (
+              <option key={`${m.provider}:${m.modelId}`} value={`${m.provider}:${m.modelId}`}>
+                [{providerLabel(g.provider)}] {m.displayName}
+                {m.contextWindow ? ` (${Math.round(m.contextWindow / 1000)}K ctx)` : ""}
+              </option>
+            ))}
+          </optgroup>
+        ))}
+      </select>
+      <button
+        disabled={disabled || !choice}
+        onClick={handleClick}
+        className={armed ? "apply-all-confirm" : undefined}
+        title="Set this model on every worker"
+      >
+        {armed ? `Confirm: apply to all?` : "Apply to all"}
+      </button>
+    </span>
   );
 }
 

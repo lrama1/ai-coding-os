@@ -301,6 +301,85 @@ export class ModelRouter implements vscode.Disposable {
     return this.detectedKeys;
   }
 
+  /**
+   * Refresh the detected-keys snapshot without touching process.env or
+   * requiring consent. Env-var presence is preserved from the last scan;
+   * only the SecretStorage flags are recomputed. Use this after
+   * storeKey/removeKey so UIs reflect the change immediately — posting
+   * the stale `getDetectedKeys()` snapshot leaves the "Stored" column
+   * out of date until the next full env scan.
+   */
+  refreshDetectedKeys(): DetectedKey[] {
+    if (this.detectedKeys.length === 0) {
+      // No env scan has run yet — synthesize a snapshot from SecretStorage
+      // so the UI can still show which providers have stored keys.
+      this.detectedKeys = Object.entries(ENV_KEY_VARS).flatMap(([provider, vars]) =>
+        vars.map((v) => ({
+          provider: provider as Provider,
+          envVar: v,
+          present: false,
+          validated: false,
+          storedInSecretStorage: this.secretKeys.has(provider as Provider),
+        }))
+      );
+      return this.detectedKeys;
+    }
+    this.detectedKeys = this.detectedKeys.map((k) => ({
+      ...k,
+      storedInSecretStorage: this.secretKeys.has(k.provider),
+    }));
+    return this.detectedKeys;
+  }
+
+  /**
+   * Validate an API key by making a minimal authenticated request to the
+   * provider's API. Returns an empty string on success, or a human-readable
+   * error message on failure. Providers without a cheap listing endpoint
+   * (cohere, local, copilot) are accepted without a network check.
+   */
+  async validateKey(provider: Provider, key: string): Promise<string> {
+    if (!key || !key.trim()) return "Empty key.";
+    try {
+      switch (provider) {
+        case "openai": {
+          const res = await fetch("https://api.openai.com/v1/models", {
+            headers: { Authorization: `Bearer ${key}` },
+          });
+          if (res.ok) return "";
+          return res.status === 401
+            ? "Key rejected (401 Unauthorized) — check that it is correct and active."
+            : `OpenAI returned HTTP ${res.status}.`;
+        }
+        case "openrouter": {
+          const res = await fetch("https://openrouter.ai/api/v1/models", {
+            headers: { Authorization: `Bearer ${key}` },
+          });
+          if (res.ok) return "";
+          return res.status === 401
+            ? "Key rejected (401 Unauthorized) — check that it is correct and active."
+            : `OpenRouter returned HTTP ${res.status}.`;
+        }
+        case "anthropic": {
+          const res = await fetch("https://api.anthropic.com/v1/models", {
+            headers: {
+              "x-api-key": key,
+              "anthropic-version": "2023-06-01",
+            },
+          });
+          if (res.ok) return "";
+          return res.status === 401
+            ? "Key rejected (401 Unauthorized) — check that it is correct and active."
+            : `Anthropic returned HTTP ${res.status}.`;
+        }
+        default:
+          // No cheap listing endpoint for cohere/local/copilot — accept as-is.
+          return "";
+      }
+    } catch (e: any) {
+      return `Could not reach ${provider} API: ${e?.message ?? e}`;
+    }
+  }
+
   async storeKey(provider: Provider, key: string): Promise<void> {
     await this.ctx.secrets.store(`aiCodingOS.key.${provider}`, key);
     this.secretKeys.set(provider, key);
@@ -436,15 +515,22 @@ export class ModelRouter implements vscode.Disposable {
   private async ensureConsent(): Promise<boolean> {
     const enabled = vscode.workspace
       .getConfiguration("aiCodingOS.envScan")
-      .get<boolean>("enabled", false);
+      .get<boolean>("enabled", true);
     if (enabled) return true;
     const choice = await vscode.window.showWarningMessage(
-      "AI Coding OS wants to scan your environment variables for API keys. Allow this session?",
+      "AI Coding OS wants to check your environment variables for known API keys (presence only — values are never logged). Allow?",
       { modal: true },
-      "Allow",
+      "Allow Once",
+      "Always Allow",
       "Deny"
     );
-    return choice === "Allow";
+    if (choice === "Always Allow") {
+      await vscode.workspace
+        .getConfiguration("aiCodingOS.envScan")
+        .update("enabled", true, vscode.ConfigurationTarget.Global);
+      return true;
+    }
+    return choice === "Allow Once";
   }
 
   dispose(): void {

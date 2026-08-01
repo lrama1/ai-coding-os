@@ -23,7 +23,11 @@ export const DEFAULT_AGENTS: Record<WorkerAgentId, AgentConfig> = {
       provider: "copilot",
       modelId: "copilot:gpt-5.6-terra",
       temperature: 0.1,
-      maxTokens: 16000,
+      // Raised from 16000: multi-file SEARCH/REPLACE diffs repeat surrounding
+      // context per block, so feature work across several files was hitting
+      // the cap and silently truncating the last file (no continuation
+      // recovery on the Copilot provider).
+      maxTokens: 32000,
       fallbackModelId: "copilot:gpt-5.6-terra",
       costTier: "balanced",
     },
@@ -39,7 +43,9 @@ export const DEFAULT_AGENTS: Record<WorkerAgentId, AgentConfig> = {
       provider: "copilot",
       modelId: "copilot:gpt-5.6-terra",
       temperature: 0.2,
-      maxTokens: 12000,
+      // Raised from 12000: full test suites with setup, cases, and mocks were
+      // being clipped at the old cap.
+      maxTokens: 24000,
       costTier: "balanced",
     },
     tools: ["read", "write", "runTests", "search"],

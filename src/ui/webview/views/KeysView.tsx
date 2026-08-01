@@ -7,6 +7,8 @@ export function KeysView() {
   const [keys, setKeys] = React.useState<DetectedKey[]>([]);
   const [provider, setProvider] = React.useState<Provider>("openai");
   const [keyInput, setKeyInput] = React.useState("");
+  const [validating, setValidating] = React.useState(false);
+  const [validationResult, setValidationResult] = React.useState<{ ok: boolean; message: string } | null>(null);
 
   React.useEffect(() => {
     vscode?.postMessage({ type: "request-detected-keys" });
@@ -14,12 +16,24 @@ export function KeysView() {
 
   useHostMessages<HostMessage>((msg) => {
     if (msg.type === "detected-keys") setKeys(msg.keys);
+    else if (msg.type === "validate-key-result" && msg.provider === provider) {
+      setValidating(false);
+      setValidationResult({ ok: msg.ok, message: msg.message });
+    }
   });
 
   function store() {
     if (!keyInput.trim()) return;
     vscode?.postMessage({ type: "store-key", provider, key: keyInput });
     setKeyInput("");
+    setValidationResult(null);
+  }
+
+  function validate() {
+    if (!keyInput.trim()) return;
+    setValidating(true);
+    setValidationResult(null);
+    vscode?.postMessage({ type: "validate-key", provider, key: keyInput });
   }
 
   function remove(p: Provider) {
@@ -54,15 +68,23 @@ export function KeysView() {
       <section>
         <h2>Store a key</h2>
         <label>Provider
-          <select value={provider} onChange={(e) => setProvider(e.target.value as Provider)}>
+          <select value={provider} onChange={(e) => { setProvider(e.target.value as Provider); setValidationResult(null); }}>
             <option value="openai">openai</option>
             <option value="anthropic">anthropic</option>
             <option value="openrouter">openrouter</option>
             <option value="cohere">cohere</option>
           </select>
         </label>
-        <label>API key <input type="password" value={keyInput} onChange={(e) => setKeyInput(e.target.value)} /></label>
-        <button onClick={store}>Store securely</button>
+        <label>API key <input type="password" value={keyInput} onChange={(e) => { setKeyInput(e.target.value); setValidationResult(null); }} /></label>
+        <div>
+          <button onClick={validate} disabled={validating || !keyInput.trim()}>
+            {validating ? "Validating…" : "Validate"}
+          </button>{" "}
+          <button onClick={store} disabled={!keyInput.trim()}>Store securely</button>
+        </div>
+        {validationResult && (
+          <p className={validationResult.ok ? "" : "error"}>{validationResult.message}</p>
+        )}
       </section>
     </div>
   );

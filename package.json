@@ -234,8 +234,8 @@
         },
         "aiCodingOS.envScan.enabled": {
           "type": "boolean",
-          "default": false,
-          "description": "Allow the extension to scan environment variables for API keys. Requires explicit consent each session."
+          "default": true,
+          "description": "Scan environment variables for known API keys (presence only — values are never logged) so the extension can show and use keys you already have set. Disable to require per-session consent before each scan."
         },
         "aiCodingOS.guardrails.maxFilesPerChange": {
           "type": "number",

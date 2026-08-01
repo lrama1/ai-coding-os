@@ -1,6 +1,13 @@
 import * as React from "react";
 import { useVsCodeApi, useHostMessages } from "../useVsCodeApi";
-import type { HostMessage, WebviewMessage } from "../../../shared/types";
+import type { HostMessage, WebviewMessage, DetectedKey, Provider } from "../../../shared/types";
+
+const BYOK_PROVIDERS: Array<{ id: Provider; label: string }> = [
+  { id: "openai", label: "OpenAI" },
+  { id: "anthropic", label: "Anthropic" },
+  { id: "openrouter", label: "OpenRouter" },
+  { id: "cohere", label: "Cohere" },
+];
 
 interface SettingsState {
   "aiCodingOS.defaults.maxTokens": number;
@@ -46,7 +53,7 @@ const DEFAULTS: SettingsState = {
     "**/.ai-coding/**",
   ],
   "aiCodingOS.copilot.enabled": true,
-  "aiCodingOS.envScan.enabled": false,
+  "aiCodingOS.envScan.enabled": true,
   "aiCodingOS.guardrails.maxFilesPerChange": 20,
   "aiCodingOS.guardrails.scaffoldMaxFiles": 100,
   "aiCodingOS.guardrails.requireApproval": true,
@@ -66,6 +73,7 @@ export function SettingsView() {
     DEFAULTS["aiCodingOS.indexing.excludeGlobs"].join("\n")
   );
   const [saved, setSaved] = React.useState(false);
+  const [keys, setKeys] = React.useState<DetectedKey[]>([]);
 
   React.useEffect(() => {
     // Only request settings — NOT webview-ready. This view now mounts
@@ -73,6 +81,7 @@ export function SettingsView() {
     // host's full initial state including session-restored, which would
     // clobber the live Chat transcript when Settings is first expanded.
     vscode?.postMessage({ type: "request-settings" });
+    vscode?.postMessage({ type: "request-detected-keys" });
   }, [vscode]);
 
   useHostMessages<HostMessage>((msg) => {
@@ -81,8 +90,19 @@ export function SettingsView() {
       setExcludeGlobsText(
         (msg.settings["aiCodingOS.indexing.excludeGlobs"] ?? DEFAULTS["aiCodingOS.indexing.excludeGlobs"]).join("\n")
       );
+    } else if (msg.type === "detected-keys") {
+      setKeys(msg.keys);
     }
   });
+
+  function keyStatus(provider: Provider): { label: string; ok: boolean } {
+    const rows = keys.filter((k) => k.provider === provider);
+    if (rows.some((k) => k.storedInSecretStorage)) return { label: "✓ stored (SecretStorage)", ok: true };
+    const envVars = rows.filter((k) => k.present).map((k) => k.envVar);
+    if (envVars.length > 0) return { label: `✓ will use env (${envVars.join(", ")})`, ok: true };
+    if (keys.length === 0) return { label: "unknown (no env scan run)", ok: false };
+    return { label: "— missing", ok: false };
+  }
 
   function update<K extends keyof SettingsState>(key: K, value: SettingsState[K]) {
     setSettings((prev) => ({ ...prev, [key]: value }));
@@ -219,6 +239,31 @@ export function SettingsView() {
           />
           Allow environment variable scanning for API keys
         </label>
+
+        <h3>API Keys (BYOK)</h3>
+        <p className="muted">
+          Keys are stored in VS Code SecretStorage, never in settings.json.
+          Environment variables are used as a fallback.
+        </p>
+        <table>
+          <thead>
+            <tr><th>Provider</th><th>Status</th></tr>
+          </thead>
+          <tbody>
+            {BYOK_PROVIDERS.map((p) => {
+              const status = keyStatus(p.id);
+              return (
+                <tr key={p.id}>
+                  <td>{p.label}</td>
+                  <td className={status.ok ? "" : "muted"}>{status.label}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+        <button onClick={() => vscode?.postMessage({ type: "open-key-management" })}>
+          Manage Keys…
+        </button>
       </section>
 
       <section>

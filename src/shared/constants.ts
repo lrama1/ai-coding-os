@@ -12,6 +12,8 @@ export const MSG = {
   STORE_KEY: "store-key",
   REMOVE_KEY: "remove-key",
   VALIDATE_KEY: "validate-key",
+  VALIDATE_KEY_RESULT: "validate-key-result",
+  OPEN_KEY_MANAGEMENT: "open-key-management",
   RUN_PROMPT: "run-prompt",
   CANCEL_RUN: "cancel-run",
   RETRY_NODE: "retry-node",

@@ -1,7 +1,10 @@
 :root {
-  --bg: var(--vscode-editor-background);
-  --fg: var(--vscode-editor-foreground);
-  --muted: var(--vscode-descriptionForeground);
+  /* --vscode-foreground is always injected into webviews; the more specific
+     editor/sidebar vars are NOT guaranteed, so fall back to --vscode-foreground
+     (and ultimately to a literal light gray) to avoid invisible black text. */
+  --bg: var(--vscode-sideBar-background, var(--vscode-editor-background, var(--vscode-editorBackground, #1e1e1e)));
+  --fg: var(--vscode-sideBar-foreground, var(--vscode-editor-foreground, var(--vscode-foreground, #cccccc)));
+  --muted: var(--vscode-descriptionForeground, var(--fg));
   --border: var(--vscode-panel-border);
   --accent: var(--vscode-button-background);
   --accent-fg: var(--vscode-button-foreground);
@@ -173,6 +176,12 @@ body {
   font-size: 10px;
 }
 
+.agent-worker-link {
+  opacity: 0.75;
+  font-style: italic;
+  margin-right: 6px;
+}
+
 .ctx-tree {
   overflow-y: auto;
   min-height: 0;
@@ -206,12 +215,21 @@ body {
 
 .ctx-row input[type="checkbox"] {
   margin: 0;
-  flex-shrink: 0;
+  /* A checkbox is a replaced element: without an explicit size its automatic
+     minimum/preferred width in a flex row can stretch to fill the whole row,
+     pushing the label out and hiding it. Pin it to a fixed square. */
+  width: 13px;
+  height: 13px;
+  flex: 0 0 13px;
+  min-width: 13px;
 }
 
 .ctx-name {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  color: var(--vscode-foreground, var(--fg));
 }
 
 .header {
@@ -570,6 +588,36 @@ th, td { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--bord
 .model-count {
   font-size: 10px;
   text-align: right;
+}
+
+.apply-all-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  margin-bottom: 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--vscode-sideBar-background, transparent);
+}
+.apply-all-picker {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.apply-all-picker .model-search {
+  flex: 1 1 120px;
+  width: auto;
+}
+.apply-all-picker .model-select {
+  flex: 2 1 200px;
+  width: auto;
+}
+.apply-all-confirm {
+  background: var(--vscode-button-secondaryBackground, #3a3d41) !important;
+  border: 1px solid var(--vscode-inputOption-activeBorder, #007acc) !important;
+  font-weight: 600;
 }
 
 /* Log link — button that opens the VS Code Output panel */
