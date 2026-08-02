@@ -42,12 +42,58 @@ export interface SmokeCheck {
   status: "passed" | "failed";
   /** What happened: HTTP status, crash output tail, or timeout note. */
   detail: string;
+  /** Whether this target is a backend (server) or frontend (client). */
+  role?: "server" | "client" | "unknown";
+  /** Directory where this target's artifacts were written, when enabled. */
+  artifactDir?: string;
+  /** Saved probe evidence (request URL + HTTP status), when a probe ran. */
+  probeUrl?: string;
 }
 
 export interface SmokeRunResult {
   status: "passed" | "failed" | "skipped";
   summary: string;
   checks: SmokeCheck[];
+  /** Root directory holding all per-target artifact dirs, when enabled. */
+  artifactDir?: string;
+  /**
+   * Present only when `keepAlive: true` was passed — kills every target
+   * process tree. The caller MUST call it once post-smoke work (e.g.
+   * browser capture) is done. Safe to call more than once.
+   */
+  killAll?: () => void;
+  /** Browser capture (screenshot/console) results, when enabled. */
+  capture?: import("./browserCapture").CaptureResult[];
+}
+
+/**
+ * Classify a target as a backend server or a frontend client. Backends are
+ * booted first and kept alive so a client that calls them can be verified
+ * against a live API; a client with no live backend is exactly the "it
+ * started but showed a blank error page" gap this closes.
+ *
+ * Pure + exported for tests. Heuristic by label/command, which is all
+ * detection gives us.
+ */
+export function targetRole(target: SmokeTarget): "server" | "client" | "unknown" {
+  const text = `${target.label} ${target.command} ${target.args.join(" ")}`.toLowerCase();
+  if (/\b(uvicorn|flask|dotnet run|spring-boot|bootrun|express|fastify|koa|hapi|nest|hono|gunicorn)\b/.test(text)) return "server";
+  if (/\b(vite|next|nuxt|astro|remix|webpack|preview)\b/.test(text)) return "client";
+  // A node/tsx script that runs a server framework reads as a server.
+  if (/\b(node|tsx|ts-node|nodemon)\b/.test(text) && /\b(server|api|index)\b/.test(text)) return "server";
+  return "unknown";
+}
+
+/**
+ * Order targets so backends boot before frontends. Stable within a role so
+ * detection order is preserved. Pure + exported for tests.
+ */
+export function orderTargetsByDependency(targets: SmokeTarget[]): SmokeTarget[] {
+  const rank = (t: SmokeTarget) => {
+    const r = targetRole(t);
+    return r === "server" ? 0 : r === "unknown" ? 1 : 2; // server < unknown < client
+  };
+  return [...targets].sort((a, b) => rank(a) - rank(b));
 }
 
 /** Filesystem access shim so detection stays unit-testable. */
@@ -332,10 +378,28 @@ export interface SmokeRunOptions {
   onProgress?: (message: string) => void;
   /** Aborts everything and kills live processes. */
   signal?: AbortSignal;
+  /**
+   * Root directory for verification artifacts. When set, each target writes
+   * its full stdout/stderr log and a probe.json evidence file under
+   * `<artifactDir>/<index>-<label>/`. Undefined = no artifacts written.
+   */
+  artifactDir?: string;
+  /**
+   * When true, target processes are NOT killed on return; the caller
+   * receives a `killAll()` on the result and is responsible for calling it.
+   * Used to keep apps alive for post-smoke browser capture (screenshots).
+   * Default false (processes killed in a finally).
+   */
+  keepAlive?: boolean;
 }
 
 /**
- * Start each target, wait for readiness, probe, and ALWAYS kill the tree.
+ * Start every target, wait for readiness, probe, and ALWAYS kill the trees.
+ *
+ * Targets run CONCURRENTLY in dependency order: backend servers are booted
+ * first and kept alive while frontend clients boot, so a client that calls
+ * a local API is verified against a live backend rather than in isolation.
+ * Every process is killed in a finally before this returns.
  *
  * Verdicts:
  *  - process exits before readiness → failed (a dev server must not exit)
@@ -349,33 +413,145 @@ export async function runSmokeTargets(targets: SmokeTarget[], opts: SmokeRunOpti
     return { status: "skipped", summary: "No smoke-testable app entrypoints detected.", checks: [] };
   }
   const timeoutMs = Math.max(3000, opts.timeoutMs ?? 30000);
-  const checks: SmokeCheck[] = [];
+  const ordered = orderTargetsByDependency(targets);
+  const running: Array<{ kill: () => void }> = [];
+  const readiness = new ReadinessTracker();
+  // Pre-register every server so clients know what to wait on before any
+  // target launches.
+  const serverLabels = ordered.filter((t) => targetRole(t) === "server").map((t) => t.label);
+  for (const label of serverLabels) readiness.register(label);
+  // Clients block until every server has answered (or failed) — a client
+  // probed before its API is up would fail for an infrastructure reason,
+  // not a code reason.
+  const serversReady = Promise.all(readiness.serverSignals(serverLabels)).then(() => undefined);
 
-  for (const target of targets) {
-    if (opts.signal?.aborted) break;
-    opts.onProgress?.(`Smoke test: starting ${target.label}…`);
-    // A stack may need longer than the default; it may never need less.
-    const budget = Math.max(timeoutMs, target.minTimeoutMs ?? 0);
-    checks.push(await runOneTarget(target, budget, opts));
+  try {
+    const checks = await Promise.all(
+      ordered.map(async (target, i) => {
+        if (opts.signal?.aborted) {
+          return cancelledCheck(target);
+        }
+        const budget = Math.max(timeoutMs, target.minTimeoutMs ?? 0);
+        const artifactDir = opts.artifactDir
+          ? path.join(opts.artifactDir, artifactDirName(i, target.label))
+          : undefined;
+        const role = targetRole(target);
+        const ready = readiness.register(target.label);
+        // Servers run unconstrained; clients await the servers first. The
+        // wait is capped by the client's own budget inside runOneTarget, so
+        // a server that never answers fails the client rather than hanging.
+        const waitFor = role === "client" && serverLabels.length > 0 ? serversReady : undefined;
+        const handle = await runOneTarget(target, budget, opts, artifactDir, ready, waitFor);
+        running.push(handle);
+        return handle.check;
+      })
+    );
+
+    const failed = checks.filter((c) => c.status === "failed");
+    const result: SmokeRunResult = {
+      status: failed.length > 0 ? "failed" : "passed",
+      summary:
+        failed.length > 0
+          ? `${failed.length} of ${checks.length} app(s) failed the smoke test: ${failed.map((f) => f.label).join(", ")}`
+          : `${checks.length} app(s) started and responded.`,
+      checks,
+      artifactDir: opts.artifactDir,
+    };
+    if (opts.keepAlive) {
+      let killed = false;
+      result.killAll = () => {
+        if (killed) return;
+        killed = true;
+        for (const r of running) r.kill();
+      };
+    }
+    return result;
+  } finally {
+    if (!opts.keepAlive) {
+      for (const r of running) r.kill();
+    }
   }
+}
 
-  const failed = checks.filter((c) => c.status === "failed");
+function cancelledCheck(target: SmokeTarget): SmokeCheck {
   return {
-    status: failed.length > 0 ? "failed" : "passed",
-    summary:
-      failed.length > 0
-        ? `${failed.length} of ${checks.length} app(s) failed the smoke test: ${failed.map((f) => f.label).join(", ")}`
-        : `${checks.length} app(s) started and responded.`,
-    checks,
+    label: target.label,
+    cwd: target.cwd,
+    command: `${target.command} ${target.args.join(" ")}`,
+    status: "failed",
+    detail: "Cancelled by user.",
+    role: targetRole(target),
   };
 }
 
-async function runOneTarget(target: SmokeTarget, timeoutMs: number, opts: SmokeRunOptions): Promise<SmokeCheck> {
+/** Filesystem-safe per-target artifact dir name. Pure for tests. */
+export function artifactDirName(index: number, label: string): string {
+  const slug = label
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, "") // drop the "(dev)"/"(uvicorn)" suffix
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40) || "app";
+  return `${String(index).padStart(2, "0")}-${slug}`;
+}
+
+interface TargetHandle {
+  check: SmokeCheck;
+  kill: () => void;
+}
+
+/** Settles once a target has answered its probe (or can never answer). */
+interface ReadySignal {
+  promise: Promise<void>;
+  resolve: () => void;
+}
+
+function newReadySignal(): ReadySignal {
+  let resolve!: () => void;
+  const promise = new Promise<void>((res) => (resolve = res));
+  return { promise, resolve };
+}
+
+/**
+ * Coordinates readiness across a concurrent batch: backend servers signal
+ * when they first answer a probe; clients wait on every server's signal
+ * before their own first probe, so a client is never verified against an
+ * API that isn't up yet.
+ */
+class ReadinessTracker {
+  private readonly signals = new Map<string, ReadySignal>();
+
+  /** Register a target and return its signal (idempotent per label). */
+  register(label: string): ReadySignal {
+    let s = this.signals.get(label);
+    if (!s) {
+      s = newReadySignal();
+      this.signals.set(label, s);
+    }
+    return s;
+  }
+
+  /** Signals of all registered server targets. */
+  serverSignals(labels: string[]): Promise<void>[] {
+    return labels.map((l) => this.register(l).promise);
+  }
+}
+
+async function runOneTarget(
+  target: SmokeTarget,
+  timeoutMs: number,
+  opts: SmokeRunOptions,
+  artifactDir?: string,
+  ready?: ReadySignal,
+  waitFor?: Promise<void>
+): Promise<TargetHandle> {
   const { spawn } = require("child_process") as typeof import("child_process");
   const commandText = `${target.command} ${target.args.join(" ")}`;
+  const role = targetRole(target);
   const output: string[] = [];
   let outputBytes = 0;
 
+  opts.onProgress?.(`Smoke test: starting ${target.label}…`);
   const child = spawn(commandText, {
     cwd: target.cwd,
     shell: true,
@@ -401,38 +577,59 @@ async function runOneTarget(target: SmokeTarget, timeoutMs: number, opts: SmokeR
   const onAbort = () => kill();
   opts.signal?.addEventListener("abort", onAbort, { once: true });
 
+  const finish = (check: Omit<SmokeCheck, "role" | "artifactDir">, probedUrl?: string): TargetHandle => {
+    const full: SmokeCheck = { ...check, role, artifactDir, probeUrl: probedUrl ?? check.probeUrl };
+    writeArtifacts(artifactDir, target, commandText, output.join(""), full);
+    // Settle readiness: a pass means the probe answered; a failure (crash or
+    // deadline) means it never will — either way, waiting clients unblock.
+    ready?.resolve();
+    return { check: full, kill };
+  };
+
   try {
     const deadline = Date.now() + timeoutMs;
     let probeUrl = target.probeUrl;
+    // A client waits for its servers to answer before its own first probe,
+    // but only up to its own deadline — a hung server must fail the client,
+    // not stall it past the budget.
+    let serversWaited = !waitFor;
 
     while (Date.now() < deadline) {
       if (opts.signal?.aborted) {
-        return { label: target.label, cwd: target.cwd, command: commandText, status: "failed", detail: "Cancelled by user." };
+        return finish({ label: target.label, cwd: target.cwd, command: commandText, status: "failed", detail: "Cancelled by user." }, probeUrl);
       }
       if (exited) {
         const tail = output.join("").slice(-1500).trim();
-        return {
+        return finish({
           label: target.label,
           cwd: target.cwd,
           command: commandText,
           status: "failed",
           detail: `Process exited (code ${exitCode}) before serving.${tail ? `\n${tail}` : ""}`,
-        };
+        }, probeUrl);
       }
       // Prefer the URL the server itself announces over the inferred one.
       const announced = urlFromOutput(output.join(""));
       if (announced) probeUrl = announced;
 
+      if (!serversWaited) {
+        // Block (within remaining budget) until servers answer or the
+        // deadline passes, whichever first.
+        const remaining = deadline - Date.now();
+        await Promise.race([waitFor!, sleep(Math.max(0, remaining))]);
+        serversWaited = true;
+      }
+
       if (probeUrl) {
         const res = await tryProbe(probeUrl);
         if (res !== undefined) {
-          return {
+          return finish({
             label: target.label,
             cwd: target.cwd,
             command: commandText,
             status: "passed",
             detail: `HTTP ${res} from ${probeUrl}`,
-          };
+          }, probeUrl);
         }
       }
       await sleep(500);
@@ -440,24 +637,69 @@ async function runOneTarget(target: SmokeTarget, timeoutMs: number, opts: SmokeR
 
     // Deadline reached with the process still alive.
     if (probeUrl) {
-      return {
+      return finish({
         label: target.label,
         cwd: target.cwd,
         command: commandText,
         status: "failed",
         detail: `Process is running but ${probeUrl} did not answer within ${Math.round(timeoutMs / 1000)}s.\n${output.join("").slice(-800).trim()}`,
-      };
+      }, probeUrl);
     }
-    return {
+    return finish({
       label: target.label,
       cwd: target.cwd,
       command: commandText,
       status: "passed",
       detail: `Process stayed alive for ${Math.round(timeoutMs / 1000)}s (no port to probe).`,
-    };
+    });
   } finally {
     opts.signal?.removeEventListener("abort", onAbort);
-    kill();
+    // Note: process is intentionally NOT killed here; the caller keeps it
+    // alive across the batch and kills all trees in runSmokeTargets' finally.
+  }
+}
+
+/**
+ * Persist verification evidence for a target. Best-effort: a read-only or
+ * failing filesystem must never fail the smoke run, so all writes are
+ * wrapped. Writes the full captured log and a machine-readable probe record.
+ */
+function writeArtifacts(
+  artifactDir: string | undefined,
+  target: SmokeTarget,
+  commandText: string,
+  log: string,
+  check: SmokeCheck
+): void {
+  if (!artifactDir) return;
+  try {
+    const fs = require("fs") as typeof import("fs");
+    fs.mkdirSync(artifactDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(artifactDir, "output.log"),
+      `# ${target.label}\n# cwd: ${target.cwd}\n# command: ${commandText}\n# status: ${check.status}\n\n${log}`,
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(artifactDir, "probe.json"),
+      JSON.stringify(
+        {
+          label: target.label,
+          cwd: target.cwd,
+          command: commandText,
+          role: check.role,
+          status: check.status,
+          probeUrl: check.probeUrl,
+          detail: check.detail,
+          at: new Date().toISOString(),
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+  } catch {
+    // Artifacts are evidence, never a gate — ignore write failures.
   }
 }
 
@@ -499,14 +741,28 @@ function sleep(ms: number): Promise<void> {
 /** Render the result for the verifier's report. */
 export function formatSmokeReport(result: SmokeRunResult): string[] {
   const lines = ["### Smoke run (does the app actually start?)", `- Status: ${result.status}`, `- ${result.summary}`];
+  if (result.artifactDir) {
+    lines.push(`- Artifacts: \`${result.artifactDir}\``);
+  }
   for (const check of result.checks) {
     const icon = check.status === "passed" ? "PASS" : "FAIL";
-    lines.push(`- ${icon}: ${check.label} — \`${check.command}\` (${check.cwd})`);
+    const role = check.role && check.role !== "unknown" ? ` [${check.role}]` : "";
+    lines.push(`- ${icon}:${role} ${check.label} — \`${check.command}\` (${check.cwd})`);
+    if (check.probeUrl) {
+      lines.push(`  - probed ${check.probeUrl}`);
+    }
     if (check.status === "failed" && check.detail) {
       lines.push("```", check.detail.slice(0, 800), "```");
     } else if (check.detail) {
       lines.push(`  - ${check.detail.split("\n")[0]}`);
     }
+    if (check.artifactDir) {
+      lines.push(`  - evidence: \`${check.artifactDir}\``);
+    }
+  }
+  if (result.capture && result.capture.length > 0) {
+    const { formatCaptureReport } = require("./browserCapture") as typeof import("./browserCapture");
+    lines.push("", ...formatCaptureReport(result.capture));
   }
   return lines;
 }

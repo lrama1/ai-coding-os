@@ -127,6 +127,33 @@ export function parseEditBlocks(text: string): ParsedEditBlock[] {
   return out;
 }
 
+/**
+ * True when a content line is one of the edit-block markers.
+ *
+ * A model that fumbles the format — re-emitting the illustration's divider,
+ * or opening a second half-formed block inside the first — leaves a bare
+ * marker line inside the REPLACE payload, and the splice writes it into the
+ * project. Observed in the field as a stray "=======" ending a generated
+ * pyproject.toml (spongebob-expert2, 2026-08). Real file content essentially
+ * never contains these as standalone lines, and when it legitimately might
+ * (documentation ABOUT the format) the cost of a retry is small.
+ */
+export function isEditBlockMarkerLine(line: string): boolean {
+  return SEARCH_RE.test(line) || REPLACE_RE.test(line) || /^\s*={5,}\s*$/.test(line);
+}
+
+/**
+ * The first edit-block marker line in `content`, or undefined when clean.
+ * Used to reject generated content and proposed diffs that would write a
+ * format artifact into the tree.
+ */
+export function findEditBlockMarkerLine(content: string): string | undefined {
+  for (const line of content.split(/\r?\n/)) {
+    if (isEditBlockMarkerLine(line)) return line.trim();
+  }
+  return undefined;
+}
+
 /** Convert parsed blocks into diffs for the guardrail/approval path. */
 export function toDiffEntries(blocks: ParsedEditBlock[]): DiffEntry[] {
   return blocks.map((b) => ({

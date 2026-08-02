@@ -13,6 +13,7 @@ import { reconcileDiff } from "../orchestration/diffReconciler";
 import {
   buildFormatCorrection,
   diagnoseEditBlocks,
+  findEditBlockMarkerLine,
   parseEditBlocks,
   toDiffEntries,
   toFileCreations,
@@ -1031,6 +1032,18 @@ Rules:
       try {
         const current = await read(uri);
         if (!snapshot.has(resolved)) snapshot.set(resolved, current);
+        // A marker line in the payload means the model echoed the edit-block
+        // format into its own answer; splicing it corrupts the file (this is
+        // how a generated pyproject.toml ended with a stray "=======").
+        const marker = findEditBlockMarkerLine(diff.after);
+        if (marker) {
+          rejected++;
+          this.audit.log(
+            "agent",
+            `Self-healing: skipped diff to ${resolved}: the replacement contains the edit-block marker "${marker}" as a bare line`
+          );
+          continue;
+        }
         // Reconcile so a partial hunk splices in place instead of replacing
         // the entire file with the hunk.
         const reconciled = reconcileDiff(current, diff, { searchFrom: consumedUpTo.get(resolved) });

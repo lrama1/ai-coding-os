@@ -1,6 +1,16 @@
 import { strict as assert } from "assert";
 import * as path from "path";
-import { SmokeFs, detectSmokeTargets, formatSmokeReport, inferJsPort, urlFromOutput } from "../src/execution/smokeRun";
+import {
+  SmokeFs,
+  SmokeTarget,
+  detectSmokeTargets,
+  formatSmokeReport,
+  inferJsPort,
+  orderTargetsByDependency,
+  targetRole,
+  artifactDirName,
+  urlFromOutput,
+} from "../src/execution/smokeRun";
 
 /** In-memory file tree for detection tests. Paths are joined with path.join. */
 function fakeFs(files: Record<string, string>): SmokeFs {
@@ -134,5 +144,76 @@ describe("formatSmokeReport", () => {
     assert.match(text, /PASS: web/);
     assert.match(text, /FAIL: api/);
     assert.match(text, /FOO is not defined/);
+  });
+
+  it("shows role, probe URL and artifact dir when present", () => {
+    const lines = formatSmokeReport({
+      status: "passed",
+      summary: "1 app(s) started and responded.",
+      artifactDir: "/p/.ai-coding/verification/2026-08-01T10-00-00",
+      checks: [
+        {
+          label: "api (uvicorn)",
+          cwd: "/p/server",
+          command: "python -m uvicorn main:app --port 8123",
+          status: "passed",
+          detail: "HTTP 200 from http://127.0.0.1:8123/",
+          role: "server",
+          probeUrl: "http://127.0.0.1:8123/",
+          artifactDir: "/p/.ai-coding/verification/2026-08-01T10-00-00/00-api",
+        },
+      ],
+    });
+    const text = lines.join("\n");
+    assert.match(text, /Artifacts: `\/p\/.ai-coding\/verification/);
+    assert.match(text, /\[server\] api \(uvicorn\)/);
+    assert.match(text, /probed http:\/\/127\.0\.0\.1:8123\//);
+    assert.match(text, /evidence: `.*00-api`/);
+  });
+});
+
+describe("targetRole", () => {
+  const t = (label: string, command: string, args: string[] = []): SmokeTarget => ({ cwd: "/p", command, args, label });
+  it("classifies backends as servers", () => {
+    assert.equal(targetRole(t("api (uvicorn)", "python", ["-m", "uvicorn", "main:app"])), "server");
+    assert.equal(targetRole(t("Api (dotnet run)", "dotnet", ["run"])), "server");
+    assert.equal(targetRole(t("web (spring-boot:run)", "mvn", ["spring-boot:run"])), "server");
+    assert.equal(targetRole(t("api (start)", "node", ["src/index.js"])), "server");
+  });
+  it("classifies dev servers as clients", () => {
+    assert.equal(targetRole(t("client (vite)", "pnpm", ["run", "dev"])), "client");
+    assert.equal(targetRole(t("web (next)", "npm", ["run", "dev"])), "client");
+    assert.equal(targetRole(t("site (astro)", "npm", ["run", "preview"])), "client");
+  });
+  it("returns unknown when nothing matches", () => {
+    assert.equal(targetRole(t("tool", "node", ["build.js"])), "unknown");
+  });
+});
+
+describe("orderTargetsByDependency", () => {
+  const t = (label: string, command: string, args: string[] = []): SmokeTarget => ({ cwd: "/p", command, args, label });
+  it("boots servers before clients", () => {
+    const client = t("web (vite)", "npm", ["run", "dev"]);
+    const server = t("api (uvicorn)", "python", ["-m", "uvicorn", "main:app"]);
+    const ordered = orderTargetsByDependency([client, server]);
+    assert.equal(ordered[0].label, "api (uvicorn)");
+    assert.equal(ordered[1].label, "web (vite)");
+  });
+  it("preserves detection order within a role", () => {
+    const a = t("a (vite)", "npm", ["run", "dev"]);
+    const b = t("b (vite)", "npm", ["run", "dev"]);
+    const s = t("s (uvicorn)", "python", ["-m", "uvicorn", "main:app"]);
+    const ordered = orderTargetsByDependency([a, b, s]);
+    assert.deepEqual(ordered.map((x) => x.label), ["s (uvicorn)", "a (vite)", "b (vite)"]);
+  });
+});
+
+describe("artifactDirName", () => {
+  it("slugifies the label and prefixes a zero-padded index", () => {
+    assert.equal(artifactDirName(0, "api (uvicorn)"), "00-api");
+    assert.equal(artifactDirName(3, "My Web App (dev)"), "03-my-web-app");
+  });
+  it("falls back to 'app' for an empty slug", () => {
+    assert.equal(artifactDirName(1, "(dev)"), "01-app");
   });
 });

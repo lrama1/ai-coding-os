@@ -489,4 +489,27 @@ describe("validateGeneratedContent", () => {
   it("checks the filename, not the path casing", () => {
     assert.ok(validateGeneratedContent("server/PACKAGE.JSON", "not json"));
   });
+
+  // Regression (spongebob-expert2, 2026-08): a generated pyproject.toml was
+  // written with a bare "=======" as its last line — the model echoed the
+  // edit-block divider inside the REPLACE section, and no gate inspected TOML.
+  it("rejects content containing a bare edit-block divider", () => {
+    const toml = [
+      "[tool.ruff.lint]",
+      'select = ["E", "F", "I", "UP", "B"]',
+      "=======",
+    ].join("\n");
+    const problem = validateGeneratedContent("server/pyproject.toml", toml);
+    assert.ok(problem, "a bare divider line must be rejected");
+    assert.match(problem!, /format artifact/);
+  });
+
+  it("rejects content containing a SEARCH or REPLACE marker", () => {
+    assert.ok(validateGeneratedContent("a.py", "x = 1\n<<<<<<< SEARCH"));
+    assert.ok(validateGeneratedContent("a.py", ">>>>>>> REPLACE\nx = 1"));
+  });
+
+  it("still accepts ordinary content that merely resembles a marker", () => {
+    assert.equal(validateGeneratedContent("a.py", "x ===\n# ===== heading"), undefined);
+  });
 });

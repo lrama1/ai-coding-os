@@ -12,6 +12,7 @@
  */
 
 import { estimateTokens } from "./contextAssembler";
+import { findEditBlockMarkerLine } from "./editBlocks";
 
 export interface PlannedFile {
   /** Forward-slash path relative to the project root. */
@@ -563,6 +564,16 @@ export function validateGeneratedContent(path: string, content: string): string 
   // as the project's real code.
   const placeholder = findPlaceholderEcho(content);
   if (placeholder) return placeholder;
+
+  // A bare edit-block marker in the body is a format artifact, not content —
+  // the model echoed the divider inside its REPLACE section. Without this the
+  // line is written into the project (observed: "=======" ending a generated
+  // pyproject.toml), and TOML/YAML/Python files have no other gate that
+  // rejects it.
+  const marker = findEditBlockMarkerLine(content);
+  if (marker) {
+    return `the content contains the edit-block marker "${marker}" as a bare line — that is a format artifact, not file content`;
+  }
 
   const name = comparablePath(path).split("/").pop() ?? "";
   if (!name.toLowerCase().endsWith(".json")) return undefined;

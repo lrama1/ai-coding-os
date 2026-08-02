@@ -8,6 +8,8 @@ import { TestExecutionResult } from "../../execution/types";
 import { getGenerationRecord } from "../../execution/generationContext";
 import { SPEC_CHECK_SYSTEM, buildSpecCheckPrompt, parseSpecCheckSummary } from "../planCritique";
 import { SmokeRunResult, detectSmokeTargets, formatSmokeReport, runSmokeTargets } from "../../execution/smokeRun";
+import { CaptureResult, captureWebTargets } from "../../execution/browserCapture";
+import { checkProjectReadme, formatReadmeReport } from "../../execution/readmeCheck";
 
 /**
  * VerifierAgent — verifies that a generated project actually works.
@@ -188,6 +190,30 @@ export class VerifierAgent extends Agent {
       lines.push("", ...formatSmokeReport(smoke));
     }
 
+    // Documentation check: the scaffold prompt promises a detailed root
+    // README, but that is prompt-enforced and soft. Verify it mechanically
+    // and surface a missing/thin README rather than letting it go silent.
+    const readme = checkProjectReadme(targetDir, {
+      exists: (p) => fs.existsSync(p),
+      readFile: (p) => {
+        try {
+          return fs.readFileSync(p, "utf8");
+        } catch {
+          return undefined;
+        }
+      },
+    });
+    lines.push("", ...formatReadmeReport(readme));
+    if (!readme.ok) {
+      this.broadcast(ctx, "finding", `Verifier: ${readme.summary}`);
+      this.tell(
+        ctx,
+        "scaffold",
+        "request",
+        `The generated project is missing required documentation: ${readme.problems.join(" ")} Add a detailed root README.md with Overview, Installation, Running Locally, and Deployment (AWS + Azure) sections.`
+      );
+    }
+
     if (healingSummary) {
       lines.push(healingSummary);
     }
@@ -258,11 +284,32 @@ export class VerifierAgent extends Agent {
       if (targets.length === 0) return undefined;
 
       ctx.onProgress?.("verifying", `Smoke run: starting ${targets.length} app(s) to confirm they boot…`);
+      // Persist evidence (full logs + probe records) under the generated
+      // project's .ai-coding dir so the user can open proof that each app
+      // actually booted and answered. A timestamped folder keeps runs apart.
+      const artifactRoot = path.join(
+        targetDir,
+        ".ai-coding",
+        "verification",
+        new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)
+      );
       const result = await runSmokeTargets(targets, {
         timeoutMs,
         signal: ctx.cancellation?.signal,
+        artifactDir: artifactRoot,
+        keepAlive: true,
         onProgress: (message) => ctx.onProgress?.("verifying", message),
       });
+
+      // Visual verification: screenshot every app that answered its probe.
+      // This is what turns "HTTP 200" into proof the page actually rendered.
+      // Apps are still alive (keepAlive) so the browser can load them.
+      try {
+        const capture = await this.runBrowserCapture(ctx, result);
+        if (capture.length > 0) result.capture = capture;
+      } finally {
+        result.killAll?.();
+      }
 
       if (result.status === "failed") {
         this.broadcast(ctx, "finding", `Verifier: smoke run failed — ${result.summary}`);
@@ -280,6 +327,43 @@ export class VerifierAgent extends Agent {
     } catch (e: any) {
       ctx.audit.log("agent", `Smoke run errored (${e?.message ?? e}) — continuing without it`);
       return undefined;
+    }
+  }
+
+  /**
+   * Screenshot every app that answered its probe, using the system's own
+   * Chrome/Edge over CDP (no browser download). Runs while smoke processes
+   * are still alive. Never throws and never blocks approval — a missing
+   * browser or a failed capture is reported, not fatal.
+   */
+  private async runBrowserCapture(ctx: AgentRunContext, smoke: SmokeRunResult): Promise<CaptureResult[]> {
+    const cfg = vscode.workspace.getConfiguration("aiCodingOS.runtimeVerification");
+    if (!cfg.get<boolean>("screenshots", true)) return [];
+
+    // Capture any target that answered an HTTP probe — that is the set of
+    // apps with a page worth rendering. Uses each check's own probeUrl.
+    const targets = smoke.checks
+      .filter((c) => c.status === "passed" && c.probeUrl && c.artifactDir)
+      .map((c) => ({ label: c.label, url: c.probeUrl!, artifactDir: c.artifactDir! }));
+    if (targets.length === 0) return [];
+
+    ctx.onProgress?.("verifying", `Capturing screenshots for ${targets.length} app(s)…`);
+    try {
+      const results = await captureWebTargets(targets, { signal: ctx.cancellation?.signal });
+      const ok = results.filter((r) => r.status === "captured").length;
+      const withErrors = results.filter((r) => r.consoleLines.some((l) => l.startsWith("[pageerror]") || l.startsWith("[console.error]"))).length;
+      if (ok > 0) {
+        this.broadcast(
+          ctx,
+          withErrors > 0 ? "finding" : "info",
+          `Verifier: captured ${ok} screenshot(s)${withErrors > 0 ? ` — ⚠ ${withErrors} page(s) logged console errors (see report)` : " ✅"}`
+        );
+      }
+      ctx.audit.log("agent", `Browser capture: ${ok}/${results.length} captured, ${withErrors} with console errors`);
+      return results;
+    } catch (e: any) {
+      ctx.audit.log("agent", `Browser capture errored (${e?.message ?? e}) — continuing without it`);
+      return [];
     }
   }
 

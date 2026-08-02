@@ -316,12 +316,24 @@ function NodeInspector({ node, nodes, onClose, onRetry }: { node: TaskGraphNode;
           <pre style={{ margin: "4px 0 0", padding: 8, whiteSpace: "pre-wrap", wordBreak: "break-word", background: "var(--vscode-textCodeBlock-background, #0d1117)", borderRadius: 3 }}>{node.logs.slice(-1).join("\n")}</pre>
         </div>
       )}
-      {typeof node.outputs?.text === "string" && (
-        <details style={{ marginTop: 10 }}>
-          <summary style={{ cursor: "pointer" }}><strong>Output details</strong> <span style={{ opacity: 0.65 }}>({node.outputs.text.length} chars)</span></summary>
-          <pre style={{ maxHeight: "35vh", overflow: "auto", margin: "6px 0 0", padding: 8, whiteSpace: "pre-wrap", wordBreak: "break-word", background: "var(--vscode-textCodeBlock-background, #0d1117)", borderRadius: 3 }}>{node.outputs.text}</pre>
-        </details>
-      )}
+      {(() => {
+        // The host writes the run result under `result`; worker nodes use
+        // `text`. Read both so a finished run's root-cause/fix summary shows
+        // here regardless of which key produced it.
+        const output =
+          typeof node.outputs?.result === "string"
+            ? node.outputs.result
+            : typeof node.outputs?.text === "string"
+              ? node.outputs.text
+              : undefined;
+        if (output === undefined) return null;
+        return (
+          <details style={{ marginTop: 10 }}>
+            <summary style={{ cursor: "pointer" }}><strong>Output details</strong> <span style={{ opacity: 0.65 }}>({output.length} chars)</span></summary>
+            <pre style={{ maxHeight: "35vh", overflow: "auto", margin: "6px 0 0", padding: 8, whiteSpace: "pre-wrap", wordBreak: "break-word", background: "var(--vscode-textCodeBlock-background, #0d1117)", borderRadius: 3 }}>{output}</pre>
+          </details>
+        );
+      })()}
     </aside>
   );
 }
@@ -377,6 +389,13 @@ function getWorkflowNextSteps(nodes: TaskGraphNode[]): string[] {
       "Resolve the failed worker before relying on downstream results.",
     ];
   }
+  const waiting = nodes.filter((node) => node.status === "waiting");
+  if (waiting.length > 0) {
+    return [
+      "The workflow is paused, not finished — proposed changes are awaiting your approval.",
+      "Approve or reject them in the AI Coding OS panel; verification and any further fixes resume afterwards.",
+    ];
+  }
   const active = nodes.filter((node) => node.status === "pending" || node.status === "running");
   if (active.length > 0) {
     return [`${active.length} task${active.length === 1 ? " is" : "s are"} still running.`, "Select a node to inspect its task and current output."];
@@ -399,6 +418,7 @@ function getWorkflowNextSteps(nodes: TaskGraphNode[]): string[] {
 function getNodeNextSteps(node: TaskGraphNode, dependents: TaskGraphNode[]): string[] {
   if (node.status === "failed") return ["Review the error above.", "The configured recovery attempts were exhausted; retry with additional context if needed."];
   if (node.status === "skipped") return ["Resolve the failed dependency shown above.", "Re-run the workflow after the dependency succeeds."];
+  if (node.status === "waiting") return ["This task is paused awaiting your approval or an answer.", "Respond in the AI Coding OS panel to resume the workflow."];
   if (node.status === "pending" || node.status === "running") return ["Wait for this worker to finish.", "Inspect the task prompt to understand its scope."];
   if (dependents.length > 0) return [`Next: ${dependents.map((dependent) => dependent.displayName ?? dependent.id).join(", ")}.`];
   if (node.agentId === "verifier") return ["Review the verification details below.", "Use the Conversation panel for project-specific commands."];

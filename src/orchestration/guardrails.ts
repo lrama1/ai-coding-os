@@ -4,6 +4,7 @@ import { AuditLog } from "./auditLog";
 import { RollbackManager } from "./rollbackManager";
 import { assessRisk, RiskAssessment } from "./riskScoring";
 import { reconcileDiff } from "./diffReconciler";
+import { findEditBlockMarkerLine } from "./editBlocks";
 
 export { RiskAssessment } from "./riskScoring";
 
@@ -166,6 +167,16 @@ export class Guardrails {
         if (d.writtenToDisk && current !== undefined) {
           this.audit.log("diff", `Kept on-disk version of ${resolved} (already written; preserving later repairs)`, { sessionId });
           out.push({ filePath: resolved, ok: true });
+          continue;
+        }
+
+        // A marker line in the payload means the model echoed the edit-block
+        // format into its own answer; writing it corrupts the file.
+        const marker = findEditBlockMarkerLine(d.after);
+        if (marker) {
+          const err = `the replacement contains the edit-block marker "${marker}" as a bare line (format artifact, not content)`;
+          this.audit.log("diff", `Rejected diff for ${resolved}: ${err}`, { sessionId });
+          out.push({ filePath: resolved, ok: false, error: err });
           continue;
         }
 

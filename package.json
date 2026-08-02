@@ -90,7 +90,6 @@
         "category": "AI Coding OS"
       },
       {
-
         "command": "aiCodingOS.runNavigation",
         "title": "AI Coding OS: Semantic Search…",
         "category": "AI Coding OS"
@@ -348,6 +347,11 @@
           "minimum": 3000,
           "description": "Per-app budget in milliseconds for the smoke run: time allowed for the process to start and answer before it is terminated."
         },
+        "aiCodingOS.runtimeVerification.screenshots": {
+          "type": "boolean",
+          "default": true,
+          "description": "After the smoke run, capture a screenshot and console output for each app that answered its HTTP probe, using the system's installed Chrome/Edge (no browser download). Provides visual proof the app rendered."
+        },
         "aiCodingOS.agents.nodeTimeoutMs": {
           "type": "number",
           "default": 600000,
@@ -495,6 +499,7 @@
     "@types/react-dom": "^18.2.19",
     "@types/sql.js": "^1.4.11",
     "@types/vscode": "^1.85.0",
+    "@types/ws": "^8.18.1",
     "@vscode/test-electron": "^2.4.0",
     "@vscode/vsce": "^3.9.2",
     "esbuild": "^0.20.0",
@@ -507,6 +512,7 @@
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
     "sql.js": "^1.14.1",
-    "ts-morph": "^22.0.0"
+    "ts-morph": "^22.0.0",
+    "ws": "^8.21.1"
   }
 }
