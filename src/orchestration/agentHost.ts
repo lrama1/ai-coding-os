@@ -635,6 +635,11 @@ export class AgentHost implements vscode.Disposable {
         files: result.files,
         taskGraph: result.taskGraph,
       };
+      this.markRunPausedForApproval(
+        runId,
+        result.taskGraph,
+        "Changes proposed — awaiting approval; verification and any further fixes continue after approval."
+      );
       this.audit.log("agent", "Run paused for diff approval; verification will resume after approved changes are applied");
     } else {
       this.pendingApprovalContinuation = undefined;
@@ -916,9 +921,64 @@ export class AgentHost implements vscode.Disposable {
     const node = graph.nodes[0];
     node.status = status;
     node.logs.push(log);
-    if (output !== undefined) node.outputs = { result: output };
+    // Mirror the final result into both keys: `result` is the host contract,
+    // `text` is what the Flow Graph's NodeInspector renders, so the run's
+    // outcome (root cause + fix) is visible on the graph, not only in chat.
+    if (output !== undefined) node.outputs = { result: output, text: output };
     this.currentNodes = graph.nodes;
     this.nodeUpdateEmitter.fire({ runId, node });
+  }
+
+  /**
+   * Mark a run as paused rather than finished.
+   *
+   * A run with a pending approval continuation is not done — verification,
+   * and possibly several fix→approve→verify rounds, still follow. Stamping
+   * the entry node "done" here made the Flow Graph declare "Workflow
+   * completed" while candidate fixes were still being tried in the chat.
+   */
+  private markRunPausedForApproval(runId: string, graph: TaskGraph | undefined, log: string): void {
+    const node = graph?.nodes[0];
+    if (!node) return;
+    node.status = "waiting";
+    node.logs.push(log);
+    this.nodeUpdateEmitter.fire({ runId, node });
+  }
+
+  /**
+   * Track post-approval remediation work as a real graph node.
+   *
+   * The remediation engineer already runs with an AgentInstance, but nothing
+   * on the graph represented it, so its fix→approve→verify cycle was
+   * invisible outside the chat. The node starts "running", moves to
+   * "waiting" while its diffs await approval, and finishes on the next
+   * resume (or stays interrupted after a reload, like any live node).
+   */
+  private addContinuationNode(
+    runId: string,
+    graph: TaskGraph | undefined,
+    instance: AgentInstance,
+    dependsOnId: string | undefined
+  ): TaskGraphNode | undefined {
+    if (!graph) return undefined;
+    if (graph.nodes.some((n) => n.id === instance.nodeId)) return undefined;
+    const node: TaskGraphNode = {
+      id: instance.nodeId,
+      type: "task",
+      agentId: instance.workerId,
+      instanceId: instance.instanceId,
+      roleId: instance.roleId,
+      domain: instance.domain,
+      displayName: instance.displayName,
+      inputs: {},
+      status: "running",
+      logs: ["Post-approval remediation started."],
+      dependsOn: dependsOnId ? [dependsOnId] : [],
+    };
+    graph.nodes.push(node);
+    this.currentNodes = graph.nodes;
+    this.nodeUpdateEmitter.fire({ runId, node });
+    return node;
   }
 
   /**
@@ -945,7 +1005,27 @@ export class AgentHost implements vscode.Disposable {
     onProgress?.("resuming", "Changes approved; resuming verification…");
     this.audit.log("agent", "Approval received; resuming paused run with Verifier");
 
-    const verifierNode = continuation.taskGraph?.nodes.find((node) => node.agentId === "verifier");
+    // Finish the remediation node whose diffs were just approved (if any),
+    // and wake the entry node the pause put to sleep.
+    const graph = continuation.taskGraph;
+    if (graph) {
+      const remediationNode = graph.nodes.find(
+        (node) => node.status === "waiting" && node.id !== `${continuation.runId}-entry`
+      );
+      if (remediationNode) {
+        remediationNode.status = "done";
+        remediationNode.logs.push("Proposed remediation approved and applied.");
+        this.nodeUpdateEmitter.fire({ runId: continuation.runId, node: remediationNode });
+      }
+      const entryNode = graph.nodes[0];
+      if (entryNode.status === "waiting") {
+        entryNode.status = "running";
+        entryNode.logs.push("Changes approved; verification resumed.");
+        this.nodeUpdateEmitter.fire({ runId: continuation.runId, node: entryNode });
+      }
+    }
+
+    const verifierNode = graph?.nodes.find((node) => node.agentId === "verifier");
     if (verifierNode) {
       verifierNode.status = "running";
       verifierNode.logs.push("resumed after diff approval");
@@ -976,12 +1056,6 @@ export class AgentHost implements vscode.Disposable {
         instance: verifierNode ? this.toAgentInstance(verifierNode) : undefined,
         cancellation,
       });
-      if (verifierNode) {
-        verifierNode.status = "done";
-        verifierNode.outputs = { text: verification.result };
-        verifierNode.logs.push("post-approval verification completed");
-        this.nodeUpdateEmitter.fire({ runId: continuation.runId, node: verifierNode });
-      }
       const appliedOriginal = this.markOriginalResultApplied(continuation.originalResult);
       // Verification is done and no remediation was proposed — the run is
       // now genuinely over, so the deferred project offer (if any) can show.
@@ -1008,7 +1082,22 @@ export class AgentHost implements vscode.Disposable {
         verifierNode.logs.push(String(error?.message ?? error));
         this.nodeUpdateEmitter.fire({ runId: continuation.runId, node: verifierNode });
       }
+      // The verifier's runtime checks failed — hand the failure to a
+      // remediation engineer (tracked as its own node) and pause again.
       return this.proposeRuntimeRemediation(continuation, String(error?.message ?? error), onProgress);
+    } finally {
+      // Terminal statuses are written only once the run is genuinely over:
+      // while a new approval continuation is pending, the nodes stay in
+      // their live states ("running", "waiting") so the Flow Graph never
+      // declares the workflow complete mid-repair.
+      if (!this.pendingApprovalContinuation && graph) {
+        for (const node of graph.nodes) {
+          if (node.status !== "running" && node.status !== "waiting") continue;
+          node.status = cancellation?.cancelled ? "skipped" : "done";
+          node.logs.push("Run completed.");
+          this.nodeUpdateEmitter.fire({ runId: continuation.runId, node });
+        }
+      }
     }
   }
 
@@ -1068,6 +1157,7 @@ export class AgentHost implements vscode.Disposable {
       readScopes: ["**"],
       writeScopes: ["**"],
     };
+    const remediationNode = this.addContinuationNode(continuation.runId, continuation.taskGraph, remediationInstance, undefined);
 
     let remediation;
     try {
@@ -1082,12 +1172,22 @@ export class AgentHost implements vscode.Disposable {
     } catch (e: any) {
       // A failed repair pass must not discard the changes the user approved.
       this.audit.log("agent", `Diagnostics repair pass failed: ${e?.message ?? e}`);
+      if (remediationNode) {
+        remediationNode.status = "failed";
+        remediationNode.logs.push(String(e?.message ?? e));
+        this.nodeUpdateEmitter.fire({ runId: continuation.runId, node: remediationNode });
+      }
       return undefined;
     }
 
     const remediationDiffs = remediation.diffs ?? [];
     if (remediationDiffs.length === 0) {
       this.audit.log("agent", "Diagnostics repair pass proposed no changes; continuing to runtime verification");
+      if (remediationNode) {
+        remediationNode.status = "done";
+        remediationNode.logs.push("No changes were necessary.");
+        this.nodeUpdateEmitter.fire({ runId: continuation.runId, node: remediationNode });
+      }
       return undefined;
     }
 
@@ -1106,6 +1206,11 @@ export class AgentHost implements vscode.Disposable {
       files: remediation.files,
       taskGraph: continuation.taskGraph,
     };
+    if (remediationNode) {
+      remediationNode.status = "waiting";
+      remediationNode.logs.push(`Proposed ${remediationDiffs.length} file change(s) — awaiting approval.`);
+      this.nodeUpdateEmitter.fire({ runId: continuation.runId, node: remediationNode });
+    }
     this.persistHook?.();
 
     return {
@@ -1149,16 +1254,24 @@ export class AgentHost implements vscode.Disposable {
     onProgress?: (phase: string, message: string) => void
   ): Promise<{ result: string; diffs?: DiffEntry[]; files?: FileCreation[]; taskGraph?: TaskGraph }> {
     onProgress?.("remediating", "Runtime verification failed; asking a Software Engineer to propose a fix…");
+    const stamp = Date.now();
     const remediationInstance: AgentInstance = {
-      instanceId: `runtime-remediation-${Date.now()}`,
+      instanceId: `runtime-remediation-${stamp}`,
       workerId: "refactor",
       roleId: "software-engineer",
-      nodeId: `runtime-remediation-${Date.now()}`,
+      nodeId: `runtime-remediation-${stamp}`,
       displayName: "Runtime Failure Remediation Engineer",
       domain: "integration",
       readScopes: ["**"],
       writeScopes: ["**"],
     };
+    const verifierNode = continuation.taskGraph?.nodes.find((node) => node.agentId === "verifier");
+    const remediationNode = this.addContinuationNode(
+      continuation.runId,
+      continuation.taskGraph,
+      remediationInstance,
+      verifierNode?.id
+    );
     const remediation = await this.runSingleAgent("refactor", {
       prompt: `A post-approval runtime verification failed. Diagnose the concrete failure and propose the smallest reliable code or configuration fix. Do not merely describe it; output diffs that resolve it.\n\nOriginal request:\n${continuation.prompt}\n\nRuntime failure:\n${failure.slice(0, 6000)}`,
       targetDir: continuation.targetDir,
@@ -1169,6 +1282,11 @@ export class AgentHost implements vscode.Disposable {
     });
     const remediationDiffs = remediation.diffs ?? [];
     if (remediationDiffs.length === 0) {
+      if (remediationNode) {
+        remediationNode.status = "failed";
+        remediationNode.logs.push("Proposed no changes.");
+        this.nodeUpdateEmitter.fire({ runId: continuation.runId, node: remediationNode });
+      }
       throw new Error(`Runtime verification failed and the remediation worker proposed no changes.\n${failure}`);
     }
     const appliedOriginal = this.markOriginalResultApplied(continuation.originalResult);
@@ -1183,6 +1301,11 @@ export class AgentHost implements vscode.Disposable {
       files: remediation.files,
       taskGraph: continuation.taskGraph,
     };
+    if (remediationNode) {
+      remediationNode.status = "waiting";
+      remediationNode.logs.push(`Proposed ${remediationDiffs.length} file change(s) — awaiting approval.`);
+      this.nodeUpdateEmitter.fire({ runId: continuation.runId, node: remediationNode });
+    }
     this.persistHook?.();
     this.audit.log("agent", `Runtime remediation proposed ${remediationDiffs.length} file change(s); awaiting approval`);
     return {

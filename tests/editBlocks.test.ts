@@ -2,6 +2,7 @@ import { strict as assert } from "assert";
 import {
   buildFormatCorrection,
   diagnoseEditBlocks,
+  findEditBlockMarkerLine,
   parseEditBlocks,
   summarizeEditBlocks,
   toDiffEntries,
@@ -166,6 +167,45 @@ describe("parseEditBlocks", () => {
       ].join("\n")
     );
     assert.deepEqual(toFileCreations(blocks), [{ path: "b.ts", content: "B", overwrite: false }]);
+  });
+
+  // Regression (spongebob-expert2, 2026-08): a repair answer echoed the
+  // divider inside its own REPLACE section. The parser has to accept the
+  // line as content — only ">>>>>>> REPLACE" closes a block — so detection
+  // lives downstream in findEditBlockMarkerLine.
+  it("captures a stray divider echoed inside the REPLACE section", () => {
+    const text = [
+      "FILE: server/pyproject.toml",
+      "<<<<<<< SEARCH",
+      "select = [\"E\", \"F\", \"I\", \"UP\", \"B\"]",
+      "=======",
+      "select = [\"E\", \"F\", \"I\", \"UP\", \"B\"]",
+      "=======",
+      ">>>>>>> REPLACE",
+    ].join("\n");
+    const blocks = parseEditBlocks(text);
+    assert.equal(blocks.length, 1);
+    assert.equal(blocks[0].replace, 'select = ["E", "F", "I", "UP", "B"]\n=======');
+    assert.equal(findEditBlockMarkerLine(blocks[0].replace), "=======");
+  });
+});
+
+describe("findEditBlockMarkerLine", () => {
+  it("finds a bare divider line", () => {
+    assert.equal(findEditBlockMarkerLine("a = 1\n=======\n"), "=======");
+  });
+
+  it("finds SEARCH and REPLACE markers", () => {
+    assert.equal(findEditBlockMarkerLine("x\n<<<<<<< SEARCH"), "<<<<<<< SEARCH");
+    assert.equal(findEditBlockMarkerLine(">>>>>>> REPLACE"), ">>>>>>> REPLACE");
+  });
+
+  it("returns undefined for ordinary content", () => {
+    assert.equal(findEditBlockMarkerLine("a = 1\nb = \"==\"\n# ===== comment"), undefined);
+  });
+
+  it("ignores short runs of '=' that are not the divider", () => {
+    assert.equal(findEditBlockMarkerLine("x ===\ny ===="), undefined);
   });
 });
 

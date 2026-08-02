@@ -36,6 +36,15 @@ export interface MissingManifestReference {
   reference: string;
   /** The path the reference resolves to, relative to the project root. */
   resolvedPath: string;
+  /**
+   * True when the reference escapes the manifest's own directory via `..`.
+   * Build backends (setuptools, hatchling) treat the manifest's directory as
+   * the package build root and hard-fail on metadata files outside it, so a
+   * `../README.md` that happens to exist at the repo root still breaks
+   * `pip install`. This is the field failure the existence check below could
+   * not see: the file exists, it is just on the wrong side of the root.
+   */
+  escapesPackageRoot: boolean;
   /** Ready-to-use prompt/log text. */
   message: string;
 }
@@ -177,15 +186,26 @@ export function findMissingManifestReferences(
           continue;
         }
         const resolvedPath = resolveAgainstManifest(file.path, reference);
-        if (existing.has(resolvedPath.toLowerCase())) continue;
+        const manifestDir = dirOf(file.path);
+        // `..` segments in the WRITTEN reference mean it climbs out of the
+        // package build root. Build backends reject that even when the target
+        // file exists, so flag it independently of the existence check.
+        const escapesPackageRoot =
+          manifestDir !== "" &&
+          norm(reference).split("/").some((seg) => seg === "..");
+        if (!escapesPackageRoot && existing.has(resolvedPath.toLowerCase())) continue;
         findings.push({
           manifestPath: norm(file.path),
           field: rule.field,
           reference,
           resolvedPath,
-          message:
-            `${norm(file.path)} declares ${rule.field} = "${reference}", which resolves to ` +
-            `${resolvedPath} — no such file was generated, so ${rule.consequence}`,
+          escapesPackageRoot,
+          message: escapesPackageRoot
+            ? `${norm(file.path)} declares ${rule.field} = "${reference}", which escapes the package ` +
+              `root (${manifestDir}/) — build backends reject metadata files outside the project ` +
+              `directory, so ${rule.consequence} even though ${resolvedPath} may exist`
+            : `${norm(file.path)} declares ${rule.field} = "${reference}", which resolves to ` +
+              `${resolvedPath} — no such file was generated, so ${rule.consequence}`,
         });
       }
     }
@@ -207,8 +227,18 @@ export function autofixableReference(finding: MissingManifestReference): { path:
   if (!/^readme(\.md|\.rst|\.txt)?$/.test(name)) return undefined;
   const packageDir = finding.manifestPath.split("/").slice(0, -1).join("/");
   const title = packageDir || "Project";
+  // For an out-of-root reference ("../README.md") the resolved path is the
+  // repo-root file, which is exactly the file the build cannot use. Satisfy
+  // the manifest with a per-package README beside it instead, keeping the
+  // basename's original casing.
+  const baseName = finding.resolvedPath.split("/").pop() ?? name;
+  const targetPath = finding.escapesPackageRoot
+    ? packageDir
+      ? `${packageDir}/${baseName}`
+      : baseName
+    : finding.resolvedPath;
   return {
-    path: finding.resolvedPath,
+    path: targetPath,
     content:
       `# ${title}\n\n` +
       `This package is described by \`${finding.manifestPath}\`.\n\n` +

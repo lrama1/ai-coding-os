@@ -136,6 +136,38 @@ describe("findMissingManifestReferences", () => {
     ]);
     assert.deepEqual(findings.map((f) => f.resolvedPath), ["backend/README.md", "worker/README.md"]);
   });
+
+  it("flags ../README.md even when the repo-root README exists", () => {
+    // The actual field failure: existence was satisfied, but the reference
+    // climbs out of backend/ and setuptools rejects it at install time.
+    const findings = findMissingManifestReferences([
+      { path: "README.md", content: "# root" },
+      {
+        path: "backend/pyproject.toml",
+        content: ['[project]', 'name = "api"', 'readme = "../README.md"'].join("\n"),
+      },
+    ]);
+    assert.equal(findings.length, 1);
+    assert.equal(findings[0].escapesPackageRoot, true);
+    assert.equal(findings[0].resolvedPath, "README.md");
+    assert.ok(/escapes the package root/.test(findings[0].message));
+  });
+
+  it("flags an out-of-root reference even when no file exists at all", () => {
+    const findings = findMissingManifestReferences([
+      { path: "backend/pyproject.toml", content: 'readme = "../README.md"' },
+    ]);
+    assert.equal(findings.length, 1);
+    assert.equal(findings[0].escapesPackageRoot, true);
+  });
+
+  it("does not flag an in-package reference that exists", () => {
+    const findings = findMissingManifestReferences([
+      { path: "backend/README.md", content: "# api" },
+      { path: "backend/pyproject.toml", content: 'readme = "README.md"' },
+    ]);
+    assert.deepEqual(findings, []);
+  });
 });
 
 describe("autofixableReference", () => {
@@ -171,5 +203,18 @@ describe("autofixableReference", () => {
       { path: "pyproject.toml", content: 'readme = "docs/overview.md"' },
     ]);
     assert.equal(autofixableReference(finding), undefined);
+  });
+
+  it("generates a per-package README beside the manifest for an out-of-root reference", () => {
+    const [finding] = findMissingManifestReferences([
+      { path: "README.md", content: "# root" },
+      { path: "backend/pyproject.toml", content: 'readme = "../README.md"' },
+    ]);
+    assert.equal(finding.escapesPackageRoot, true);
+    const fix = autofixableReference(finding);
+    assert.ok(fix);
+    // The build cannot use the repo-root README, so the fix lands in backend/.
+    assert.equal(fix!.path, "backend/README.md");
+    assert.ok(fix!.content.startsWith("# backend"));
   });
 });

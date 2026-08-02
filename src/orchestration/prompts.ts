@@ -274,6 +274,21 @@ Cover what the request actually asks for:
 - Every route, component, model, and service the spec implies — fully written
 - Config files (tsconfig, vite.config, etc.) with settings that actually work
 
+ALWAYS emit a detailed README.md at the project root. It is a required
+deliverable of every generated project, not an optional extra. It MUST contain
+these sections, grounded in the real files and package.json scripts you emit
+(never invent commands the project does not have):
+- ## Overview — the purpose and functionality of the project: what it does,
+  who it is for, and the major features/components (client, server, etc.).
+- ## Installation — every prerequisite tool (Node/Python/.NET/etc. with
+  versions) and the exact dependency-install command(s) for each package.
+- ## Running Locally — the exact commands to start each part (client dev
+  server, API server, etc.), the ports they bind, and how to open/use it.
+- ## Deployment — concrete steps to deploy to BOTH AWS and Azure, tailored to
+  this project's stack (e.g. static client to S3+CloudFront / Azure Static Web
+  Apps; API to ECS/App Service or Lambda/Azure Functions). Name the services
+  and give the commands or workflow.
+
 Do NOT include:
 - node_modules or any generated/installed artifacts
 - lockfiles
@@ -375,6 +390,11 @@ Plan the whole project:
 - A shared types/models file wherever two or more files exchange the same shape.
   Declare it once and have both sides depend on it, rather than repeating it.
 
+ALWAYS plan a README.md at the project root. It is a required deliverable of
+every generated project, not an optional extra. It will be written on its own
+turn like any other file; its "purpose" is "Project documentation" and it has
+no exports and no local dependencies.
+
 Do NOT plan:
 - node_modules, lockfiles, or any generated artifact
 - Test files — the Test agent writes those
@@ -426,7 +446,21 @@ CRITICAL:
   only. In an npm workspace, depend on a sibling package with "*" or a real
   version range. "workspace:*" makes npm install fail with EUNSUPPORTEDPROTOCOL
   before a single line of code runs.
-- Write only the file you were asked for, even if you can see others are missing.`;
+- Write only the file you were asked for, even if you can see others are missing.
+
+When the file you are writing is README.md, it MUST be detailed and contain
+these sections, grounded in the real manifest and package.json scripts (never
+invent commands the project does not have):
+- ## Overview — the purpose and functionality of the project: what it does,
+  who it is for, and the major features/components (client, server, etc.).
+- ## Installation — every prerequisite tool (Node/Python/.NET/etc. with
+  versions) and the exact dependency-install command(s) for each package.
+- ## Running Locally — the exact commands to start each part (client dev
+  server, API server, etc.), the ports they bind, and how to open/use it.
+- ## Deployment — concrete steps to deploy to BOTH AWS and Azure, tailored to
+  this project's stack (e.g. static client to S3+CloudFront / Azure Static Web
+  Apps; API to ECS/App Service or Lambda/Azure Functions). Name the services
+  and give the commands or workflow.`;
 
 export const VERIFIER_SYSTEM = `You are the Verifier agent in the AI Coding OS.
 Your job is to verify that a generated project actually works by running
